@@ -1,0 +1,239 @@
+import { Router } from 'express';
+import { many, one, query, tx, logEvent } from '../db.js';
+import { HttpError } from '../lib/auth.js';
+import { renderVars, spin, buildEmail } from '../lib/template.js';
+import { sendMail } from '../services/mailer.js';
+
+const router = Router();
+
+/** Add contacts to a campaign (skips unsubscribed/bounced and people already in it). Returns count added. */
+export async function enrollContacts(campaignId, contactIds) {
+  if (!contactIds.length) return 0;
+  const first = await one('SELECT delay_days FROM sequence_steps WHERE campaign_id=$1 AND step_number=1', [campaignId]);
+  const delay = first?.delay_days || 0;
+  const { rowCount } = await query(
+    `INSERT INTO enrollments (campaign_id, contact_id, next_send_at)
+     SELECT $1, c.id, now() + ($3 || ' days')::interval FROM contacts c
+     WHERE c.id = ANY($2) AND c.unsubscribed_at IS NULL AND c.bounced_at IS NULL
+     ON CONFLICT (campaign_id, contact_id) DO NOTHING`,
+    [campaignId, contactIds, String(delay)]
+  );
+  return rowCount;
+}
+
+const STATS_SQL = `
+  SELECT
+    count(*)::int AS enrolled,
+    count(*) FILTER (WHERE e.current_step > 0)::int AS contacted,
+    count(*) FILTER (WHERE e.status='active')::int AS active,
+    count(*) FILTER (WHERE e.status='paused')::int AS paused,
+    count(*) FILTER (WHERE e.status='completed')::int AS completed,
+    count(*) FILTER (WHERE e.replied_at IS NOT NULL)::int AS replied,
+    count(*) FILTER (WHERE e.status='bounced')::int AS bounced,
+    count(*) FILTER (WHERE e.status='unsubscribed')::int AS unsubscribed,
+    count(*) FILTER (WHERE e.status='failed')::int AS failed,
+    count(*) FILTER (WHERE EXISTS (SELECT 1 FROM messages m WHERE m.enrollment_id=e.id AND m.first_opened_at IS NOT NULL))::int AS opened,
+    count(*) FILTER (WHERE EXISTS (SELECT 1 FROM messages m WHERE m.enrollment_id=e.id AND m.first_clicked_at IS NOT NULL))::int AS clicked,
+    (SELECT count(*) FROM messages m WHERE m.campaign_id=$1 AND m.status IN ('sent','bounced'))::int AS emails_sent
+  FROM enrollments e WHERE e.campaign_id=$1`;
+
+async function loadCampaign(id) {
+  const campaign = await one('SELECT * FROM campaigns WHERE id=$1', [id]);
+  if (!campaign) throw new HttpError(404, 'Campaign not found');
+  campaign.steps = await many('SELECT * FROM sequence_steps WHERE campaign_id=$1 ORDER BY step_number', [id]);
+  campaign.mailbox_ids = (await many('SELECT mailbox_id FROM campaign_mailboxes WHERE campaign_id=$1', [id])).map((r) => r.mailbox_id);
+  campaign.stats = await one(STATS_SQL, [id]);
+  return campaign;
+}
+
+router.get('/', async (req, res) => {
+  const campaigns = await many('SELECT * FROM campaigns ORDER BY created_at DESC');
+  for (const c of campaigns) {
+    c.stats = await one(STATS_SQL, [c.id]);
+    c.step_count = (await one('SELECT count(*)::int AS n FROM sequence_steps WHERE campaign_id=$1', [c.id])).n;
+  }
+  res.json(campaigns);
+});
+
+const SETTINGS = ['name', 'timezone', 'send_days', 'start_hour', 'end_hour', 'track_opens', 'track_clicks', 'stop_on_reply', 'include_unsubscribe', 'unsubscribe_text', 'max_bounce_rate'];
+
+async function saveCampaign(client, id, b) {
+  const sets = [];
+  const vals = [id];
+  for (const k of SETTINGS) if (b[k] !== undefined) { vals.push(b[k]); sets.push(`${k}=$${vals.length}`); }
+  if (b.start_hour !== undefined && b.end_hour !== undefined && Number(b.end_hour) <= Number(b.start_hour)) throw new HttpError(400, 'End hour must be after start hour');
+  if (b.timezone) {
+    try { new Intl.DateTimeFormat('en-US', { timeZone: b.timezone }); } catch { throw new HttpError(400, `Unknown timezone ${b.timezone}`); }
+  }
+  if (sets.length) await client.query(`UPDATE campaigns SET ${sets.join(', ')}, updated_at=now() WHERE id=$1`, vals);
+
+  if (Array.isArray(b.steps)) {
+    b.steps.forEach((s, i) => { if (!String(s.body || '').trim()) throw new HttpError(400, `Step ${i + 1} has no body`); });
+    if (b.steps[0] && !String(b.steps[0].subject || '').trim()) throw new HttpError(400, 'The first email needs a subject');
+    await client.query('DELETE FROM sequence_steps WHERE campaign_id=$1', [id]);
+    for (const [i, s] of b.steps.entries()) {
+      await client.query(
+        `INSERT INTO sequence_steps (campaign_id, step_number, delay_days, subject, body, thread_reply) VALUES ($1,$2,$3,$4,$5,$6)`,
+        [id, i + 1, Math.max(0, Number(s.delay_days) || 0), s.subject || '', s.body || '', s.thread_reply !== false]
+      );
+    }
+  }
+  if (Array.isArray(b.mailbox_ids)) {
+    await client.query('DELETE FROM campaign_mailboxes WHERE campaign_id=$1', [id]);
+    for (const mid of b.mailbox_ids) await client.query('INSERT INTO campaign_mailboxes VALUES ($1,$2) ON CONFLICT DO NOTHING', [id, mid]);
+  }
+}
+
+router.post('/', async (req, res) => {
+  const b = req.body || {};
+  if (!b.name) throw new HttpError(400, 'Campaign name is required');
+  const id = await tx(async (c) => {
+    const { rows: [row] } = await c.query('INSERT INTO campaigns (name) VALUES ($1) RETURNING id', [b.name]);
+    await saveCampaign(c, row.id, b);
+    return row.id;
+  });
+  res.status(201).json(await loadCampaign(id));
+});
+
+router.get('/:id', async (req, res) => {
+  const campaign = await loadCampaign(req.params.id);
+  campaign.step_stats = await many(
+    `SELECT s.step_number, s.subject,
+       count(m.id) FILTER (WHERE m.status IN ('sent','bounced'))::int AS sent,
+       count(m.id) FILTER (WHERE m.first_opened_at IS NOT NULL)::int AS opened,
+       count(m.id) FILTER (WHERE m.first_clicked_at IS NOT NULL)::int AS clicked,
+       count(m.id) FILTER (WHERE m.replied_at IS NOT NULL)::int AS replied,
+       count(m.id) FILTER (WHERE m.status='bounced')::int AS bounced
+     FROM sequence_steps s LEFT JOIN messages m ON m.campaign_id=s.campaign_id AND m.step_number=s.step_number
+     WHERE s.campaign_id=$1 GROUP BY s.step_number, s.subject ORDER BY s.step_number`,
+    [campaign.id]
+  );
+  res.json(campaign);
+});
+
+router.put('/:id', async (req, res) => {
+  await loadCampaign(req.params.id);
+  await tx((c) => saveCampaign(c, Number(req.params.id), req.body || {}));
+  res.json(await loadCampaign(req.params.id));
+});
+
+router.delete('/:id', async (req, res) => {
+  await query('DELETE FROM campaigns WHERE id=$1', [req.params.id]);
+  res.json({ ok: true });
+});
+
+router.post('/:id/start', async (req, res) => {
+  const c = await loadCampaign(req.params.id);
+  if (!c.steps.length) throw new HttpError(400, 'Add at least one email to the sequence first');
+  if (!c.mailbox_ids.length) throw new HttpError(400, 'Pick at least one mailbox to send from');
+  if (!c.stats.enrolled) throw new HttpError(400, 'Add some contacts to this campaign first');
+  await query(`UPDATE campaigns SET status='active', paused_reason=NULL, updated_at=now() WHERE id=$1`, [c.id]);
+  await logEvent('campaign_started', { campaignId: c.id });
+  res.json(await loadCampaign(c.id));
+});
+
+router.post('/:id/pause', async (req, res) => {
+  await query(`UPDATE campaigns SET status='paused', paused_reason='Paused manually', updated_at=now() WHERE id=$1`, [req.params.id]);
+  await logEvent('campaign_paused', { campaignId: Number(req.params.id), meta: { reason: 'manual' } });
+  res.json(await loadCampaign(req.params.id));
+});
+
+router.post('/:id/enroll', async (req, res) => {
+  const c = await loadCampaign(req.params.id);
+  let ids = (req.body.contact_ids || []).map(Number);
+  if (req.body.tag) ids = ids.concat((await many('SELECT id FROM contacts WHERE $1 = ANY(tags)', [req.body.tag])).map((r) => r.id));
+  if (req.body.all) ids = (await many('SELECT id FROM contacts')).map((r) => r.id);
+  const added = await enrollContacts(c.id, [...new Set(ids)]);
+  if (c.status === 'completed' && added) await query(`UPDATE campaigns SET status='active' WHERE id=$1`, [c.id]);
+  res.json({ added });
+});
+
+const ENROLL_FILTERS = {
+  all: 'TRUE',
+  active: `e.status='active'`,
+  not_contacted: `e.current_step=0 AND e.status='active'`,
+  not_opened: `e.current_step>0 AND e.status NOT IN ('bounced') AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.enrollment_id=e.id AND m.first_opened_at IS NOT NULL)`,
+  opened: `EXISTS (SELECT 1 FROM messages m WHERE m.enrollment_id=e.id AND m.first_opened_at IS NOT NULL)`,
+  opened_no_reply: `e.replied_at IS NULL AND EXISTS (SELECT 1 FROM messages m WHERE m.enrollment_id=e.id AND m.first_opened_at IS NOT NULL)`,
+  clicked: `EXISTS (SELECT 1 FROM messages m WHERE m.enrollment_id=e.id AND m.first_clicked_at IS NOT NULL)`,
+  replied: 'e.replied_at IS NOT NULL',
+  bounced: `e.status='bounced'`,
+  unsubscribed: `e.status='unsubscribed'`,
+  completed: `e.status='completed'`,
+  paused: `e.status='paused'`,
+  failed: `e.status IN ('failed','stopped')`,
+};
+
+router.get('/:id/enrollments', async (req, res) => {
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const limit = Math.min(200, Number(req.query.limit) || 50);
+  const params = [req.params.id];
+  const where = ['e.campaign_id=$1', ENROLL_FILTERS[req.query.filter] || 'TRUE'];
+  if (req.query.search) {
+    params.push(`%${req.query.search}%`);
+    where.push(`(c.email ILIKE $2 OR c.first_name ILIKE $2 OR c.last_name ILIKE $2 OR c.company ILIKE $2)`);
+  }
+  const w = where.join(' AND ');
+  const total = (await one(`SELECT count(*)::int AS n FROM enrollments e JOIN contacts c ON c.id=e.contact_id WHERE ${w}`, params)).n;
+  params.push(limit, (page - 1) * limit);
+  const rows = await many(
+    `SELECT e.*, c.email, c.first_name, c.last_name, c.company, mb.email AS mailbox_email,
+       agg.opens, agg.clicks, agg.last_opened_at, agg.first_opened_at, agg.bounce_reason
+     FROM enrollments e JOIN contacts c ON c.id=e.contact_id LEFT JOIN mailboxes mb ON mb.id=e.mailbox_id
+     LEFT JOIN LATERAL (
+       SELECT coalesce(sum(open_count),0)::int AS opens, coalesce(sum(click_count),0)::int AS clicks,
+              max(last_opened_at) AS last_opened_at, min(first_opened_at) AS first_opened_at, max(bounce_reason) AS bounce_reason
+       FROM messages m WHERE m.enrollment_id=e.id) agg ON TRUE
+     WHERE ${w} ORDER BY e.last_sent_at DESC NULLS LAST, e.id DESC
+     LIMIT $${params.length - 1} OFFSET $${params.length}`,
+    params
+  );
+  res.json({ rows, total, page, limit });
+});
+
+router.post('/:id/enrollments/:eid/:action', async (req, res) => {
+  const { id, eid, action } = req.params;
+  if (action === 'pause') await query(`UPDATE enrollments SET status='paused' WHERE id=$1 AND campaign_id=$2 AND status='active'`, [eid, id]);
+  else if (action === 'resume') await query(`UPDATE enrollments SET status='active', next_send_at=COALESCE(next_send_at, now()) WHERE id=$1 AND campaign_id=$2 AND status IN ('paused','failed','stopped')`, [eid, id]);
+  else if (action === 'remove') await query('DELETE FROM enrollments WHERE id=$1 AND campaign_id=$2', [eid, id]);
+  else if (action === 'mark-replied') {
+    await query(`UPDATE enrollments SET status='replied', replied_at=COALESCE(replied_at, now()), next_send_at=NULL WHERE id=$1 AND campaign_id=$2`, [eid, id]);
+    const e = await one('SELECT contact_id FROM enrollments WHERE id=$1', [eid]);
+    if (e) await logEvent('reply', { enrollmentId: Number(eid), campaignId: Number(id), contactId: e.contact_id, meta: { manual: true } });
+  } else throw new HttpError(400, 'Unknown action');
+  res.json({ ok: true });
+});
+
+async function previewData(campaignId, stepNumber, contactId) {
+  const step = await one('SELECT * FROM sequence_steps WHERE campaign_id=$1 AND step_number=$2', [campaignId, stepNumber || 1]);
+  if (!step) throw new HttpError(404, 'Step not found');
+  const contact = contactId
+    ? await one('SELECT * FROM contacts WHERE id=$1', [contactId])
+    : await one('SELECT c.* FROM contacts c JOIN enrollments e ON e.contact_id=c.id WHERE e.campaign_id=$1 ORDER BY e.id LIMIT 1', [campaignId]);
+  const mailbox = await one('SELECT m.* FROM mailboxes m JOIN campaign_mailboxes cm ON cm.mailbox_id=m.id WHERE cm.campaign_id=$1 LIMIT 1', [campaignId]);
+  const sample = contact || { first_name: 'Alex', last_name: 'Doe', company: 'Acme Inc', email: 'alex@acme.com', title: 'Founder', custom: {} };
+  const s = renderVars(step.subject, sample, mailbox || {});
+  const b = renderVars(step.body, sample, mailbox || {});
+  const signature = mailbox ? renderVars(mailbox.signature || '', sample, mailbox).text : '';
+  const { html, text } = buildEmail({ body: spin(b.text), signature, tracking: false });
+  return { step, contact: sample, mailbox, subject: spin(s.text), html, text, missing: [...new Set([...s.missing, ...b.missing])] };
+}
+
+router.get('/:id/preview', async (req, res) => {
+  const p = await previewData(req.params.id, Number(req.query.step) || 1, req.query.contact_id);
+  res.json({ subject: p.subject, html: p.html, text: p.text, missing: p.missing, contact: p.contact, from: p.mailbox?.email || null });
+});
+
+router.post('/:id/test', async (req, res) => {
+  if (!req.body.to) throw new HttpError(400, 'Enter an email address to send the test to');
+  const p = await previewData(req.params.id, Number(req.body.step) || 1, req.body.contact_id);
+  if (!p.mailbox) throw new HttpError(400, 'Pick a mailbox for this campaign first');
+  try {
+    await sendMail(p.mailbox, { to: req.body.to, subject: `[TEST] ${p.subject}`, html: p.html, text: p.text, messageIdHeader: `<test-${Date.now()}@${p.mailbox.email.split('@')[1]}>` });
+  } catch (err) {
+    throw new HttpError(502, `Send failed: ${err.message}`);
+  }
+  res.json({ ok: true });
+});
+
+export default router;
