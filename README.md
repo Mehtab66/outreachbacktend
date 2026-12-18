@@ -17,15 +17,27 @@ npm run dev                      # http://localhost:4000
 
 The database tables are created automatically when the server starts (`npm run migrate` runs them on their own).
 
-### Run the backend and database with Docker
+### Run the full application with Docker
 
-From this repository's folder, copy `.env.example` to `.env` if you do not already have a `.env`, then set your admin login and secrets. Start the containers with:
+The frontend and backend are separate repositories. Check them out side by side as `client` and `server`, then run Compose from the `server` folder:
+
+```bash
+cd ~/projects
+git clone https://github.com/Mehtab66/outreachFrontend.git client
+git clone https://github.com/Mehtab66/outreachbacktend.git server
+cd server
+cp .env.example .env
+```
+
+Edit `.env` to set your admin login, strong `JWT_SECRET` and `ENCRYPTION_KEY`, and a strong `POSTGRES_PASSWORD`. Set `PUBLIC_URL` to the URL users and email recipients will reach (for example, `http://<vm-ip>` for a temporary test, or your HTTPS domain for production). Keep `DISABLE_WORKERS=true` until you are ready for scheduled email sending and inbox sync.
+
+Start the full application:
 
 ```bash
 docker compose up --build -d
 ```
 
-The backend is available at `http://localhost:4000`. Docker Compose starts PostgreSQL first and the backend connects to it using the internal hostname `db`. The database data is kept in a Docker volume when the containers are stopped.
+The dashboard is available on port 80. Nginx serves the built React files and forwards `/api`, `/t/`, and `/u/` requests to the backend. PostgreSQL and the backend are not exposed publicly; the database is available to the backend through Docker's internal network. Database data is kept in the `pgdata` volume when containers are stopped.
 
 To stop the containers without deleting the database:
 
@@ -33,14 +45,15 @@ To stop the containers without deleting the database:
 docker compose down
 ```
 
-The frontend is a separate repository and is not included in this Docker image. Build and host it separately, setting `VITE_API_URL` to the public backend URL before building it. Set `PUBLIC_URL` in the backend `.env` to the public URL used for tracking and unsubscribe links.
+Open `http://<vm-ip>/health` to check the backend through the frontend proxy. For production, put the VM behind HTTPS and set `PUBLIC_URL` to that HTTPS domain.
 
 ## Environment (`.env`)
 
 | Variable | Meaning |
 |---|---|
 | `PUBLIC_URL` | Public base URL for open/click/unsubscribe links (an ngrok URL in development, your tracking domain in production) |
-| `DATABASE_URL` | Postgres connection string |
+| `DATABASE_URL` | Postgres connection string for local development; Docker Compose sets the internal container URL |
+| `POSTGRES_PASSWORD` | Password for the PostgreSQL container when using Docker Compose |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Dashboard login |
 | `JWT_SECRET`, `ENCRYPTION_KEY` | Long random strings. **Never change `ENCRYPTION_KEY` after adding mailboxes.** |
 | `SCHEDULER_INTERVAL_SECONDS` | How often due emails are sent (default 30) |
@@ -80,7 +93,7 @@ npm install --omit=dev
 npm start
 ```
 
-Run it behind HTTPS on a tracking subdomain (e.g. `track.yourdomain.com`), keep it running with pm2 or systemd, and set `PUBLIC_URL` to that domain. If the frontend repo is checked out next to this one as `client/` and built, this server also serves the dashboard.
+Run the Docker Compose stack behind HTTPS on your domain and set `PUBLIC_URL` to that same public domain. The frontend image serves the dashboard; its Nginx config proxies API and tracking requests to the backend.
 
 ## Deliverability checklist
 
