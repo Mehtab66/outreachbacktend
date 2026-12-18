@@ -1,0 +1,24 @@
+{
+  "name": "outreach-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "dev": "node --watch src/index.js",
+    "start": "node src/index.js",
+    "migrate": "node src/migrate.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "csv-parse": "^5.5.6",
+    "dotenv": "^16.4.5",
+    "express": "^5.1.0",
+    "imapflow": "^1.0.190",
+    "jsonwebtoken": "^9.0.2",
+    "mailparser": "^3.7.2",
+    "multer": "^2.0.0",
+    "nodemailer": "^6.10.0",
+    "pg": "^8.13.1"
+  }
+}
