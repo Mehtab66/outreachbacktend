@@ -4,22 +4,22 @@ Backend for the self-hosted cold email outreach system. It sends sequences from 
 
 Frontend: [outreachFrontend](https://github.com/Mehtab66/outreachFrontend)
 
-**Stack:** Node.js 20+ · Express 5 · PostgreSQL · nodemailer · imapflow · mailparser
+**Stack:** Node.js 26 LTS · Express 5 · PostgreSQL · nodemailer · imapflow · mailparser
 
-## Run locally
+## Local development
+
+Install dependencies, create a local `.env`, and set `DATABASE_URL` to a development PostgreSQL instance reachable from the host. Then run:
 
 ```bash
-docker compose up -d db          # PostgreSQL on localhost:5432 (or use your own Postgres)
 npm install
-cp .env.example .env             # Windows: copy .env.example .env  (then edit the values)
-npm run dev                      # http://localhost:4000
+npm run dev
 ```
 
 The database tables are created automatically when the server starts (`npm run migrate` runs them on their own).
 
-### Run the full application with Docker
+## Production deployment on a shared VM
 
-The frontend and backend are separate repositories. Check them out side by side as `client` and `server`, then run Compose from the `server` folder:
+The frontend and backend are separate repositories. Check them out side by side as `client` and `server`; the Compose file in `server/` builds `../client`:
 
 ```bash
 cd ~/projects
@@ -29,33 +29,55 @@ cd server
 cp .env.example .env
 ```
 
-Edit `.env` to set your admin login, strong `JWT_SECRET` and `ENCRYPTION_KEY`, and a strong `POSTGRES_PASSWORD`. Set `PUBLIC_URL` to the URL users and email recipients will reach (for example, `http://<vm-ip>` for a temporary test, or your HTTPS domain for production). Keep `DISABLE_WORKERS=true` until you are ready for scheduled email sending and inbox sync.
+Edit `.env` and set `PUBLIC_URL` to the public HTTPS origin, `ADMIN_EMAIL`, and strong values for `ADMIN_PASSWORD`, `POSTGRES_PASSWORD`, `JWT_SECRET`, and `ENCRYPTION_KEY`. Generate each secret separately using `openssl rand -hex 32`. Keep the database password hex-only because Compose embeds it in the PostgreSQL connection URL. Compose refuses to start if a required value is blank. Keep `DISABLE_WORKERS=true` until email sending and inbox sync are intentionally enabled.
 
-Start the full application:
+Start and inspect the stack from `~/projects/server`:
 
 ```bash
 docker compose up --build -d
+docker compose ps
+docker compose logs --tail=100 app frontend db
+curl -I http://127.0.0.1:8081/health
 ```
 
-The dashboard is available on port 80. Nginx serves the built React files and forwards `/api`, `/t/`, and `/u/` requests to the backend. PostgreSQL and the backend are not exposed publicly; the database is available to the backend through Docker's internal network. Database data is kept in the `pgdata` volume when containers are stopped.
+Compose uses the project name `cold-outreach`, keeps PostgreSQL data in its `pgdata` volume, and applies log rotation to every service. PostgreSQL and the backend have no host port mappings. Only the frontend is published, bound to `127.0.0.1:8081`, so it does not conflict with host Nginx or other applications on the VM.
 
-To stop the containers without deleting the database:
+### Connect the VM's existing Nginx
+
+Add a dedicated virtual host for the outreach domain to the host's existing Nginx configuration. Do not change the existing PerfectCcm virtual host. In the outreach HTTPS server block, proxy requests to the frontend container:
+
+```nginx
+location / {
+    client_max_body_size 20m;
+    proxy_pass http://127.0.0.1:8081;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+The frontend container serves the React files and proxies `/api/`, `/t/`, `/u/`, and `/health` internally to `http://app:4000`. It preserves the host Nginx HTTPS scheme, and accepts CSV uploads up to 20 MB. After adding the separate virtual host and certificate, validate and reload host Nginx with `sudo nginx -t && sudo systemctl reload nginx`. Set `PUBLIC_URL` to the outreach HTTPS origin.
+
+For later updates, pull both repositories and rebuild this Compose project:
 
 ```bash
-docker compose down
+cd ~/projects/client && git pull
+cd ~/projects/server && git pull
+docker compose up --build -d
 ```
 
-Open `http://<vm-ip>/health` to check the backend through the frontend proxy. For production, put the VM behind HTTPS and set `PUBLIC_URL` to that HTTPS domain.
+Stop the stack without deleting persistent data with `docker compose down`. Do not use `docker compose down -v` unless you intend to delete its database volume.
 
 ## Environment (`.env`)
 
 | Variable | Meaning |
 |---|---|
 | `PUBLIC_URL` | Public base URL for open/click/unsubscribe links (an ngrok URL in development, your tracking domain in production) |
-| `DATABASE_URL` | Postgres connection string for local development; Docker Compose sets the internal container URL |
-| `POSTGRES_PASSWORD` | Password for the PostgreSQL container when using Docker Compose |
-| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Dashboard login |
-| `JWT_SECRET`, `ENCRYPTION_KEY` | Long random strings. **Never change `ENCRYPTION_KEY` after adding mailboxes.** |
+| `DATABASE_URL` | PostgreSQL connection string for running the server directly; Compose constructs its private internal URL |
+| `POSTGRES_PASSWORD` | Required hex-only password for the PostgreSQL container |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Required dashboard login values |
+| `JWT_SECRET`, `ENCRYPTION_KEY` | Required random secrets. **Never change `ENCRYPTION_KEY` after adding mailboxes.** |
 | `SCHEDULER_INTERVAL_SECONDS` | How often due emails are sent (default 30) |
 | `INBOX_SYNC_INTERVAL_SECONDS` | How often inboxes are read for replies and bounces (default 120) |
 | `DISABLE_WORKERS` | `true` = API only, nothing is sent or synced |
@@ -85,15 +107,6 @@ All `/api/*` routes need `Authorization: Bearer <token>` from `POST /api/auth/lo
 | Campaigns | `GET/POST /api/campaigns`, `GET/PUT/DELETE /api/campaigns/:id`, `POST /:id/start`, `POST /:id/pause`, `POST /:id/enroll`, `GET /:id/enrollments`, `POST /:id/enrollments/:eid/(pause\|resume\|remove\|mark-replied)`, `GET /:id/preview`, `POST /:id/test` |
 | Stats | `GET /api/stats/overview`, `GET /api/activity`, `GET /api/replies`, `POST /api/replies/:id/read` |
 | Public | `GET /t/o/:id.gif`, `GET /t/c/:id`, `GET/POST /u/:token`, `GET /health` |
-
-## Production
-
-```bash
-npm install --omit=dev
-npm start
-```
-
-Run the Docker Compose stack behind HTTPS on your domain and set `PUBLIC_URL` to that same public domain. The frontend image serves the dashboard; its Nginx config proxies API and tracking requests to the backend.
 
 ## Deliverability checklist
 

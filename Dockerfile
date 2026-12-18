@@ -4,9 +4,9 @@
 #  Docker runs the steps top to bottom and saves each step as a "layer".
 # ============================================================
 
-# 1) Start from a ready-made box that already has Node.js 20 installed.
+# 1) Start from a ready-made box that already has Node.js 26 LTS installed.
 #    "alpine" = a very small Linux, so the image stays small.
-FROM node:20-alpine
+FROM node:26-alpine
 
 # 2) Make a folder /app inside the box and work from there (like "cd /app").
 WORKDIR /app

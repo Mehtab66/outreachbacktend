@@ -1,9 +1,12 @@
 import 'dotenv/config';
 
+const databaseUrl = process.env.DATABASE_URL?.trim();
+if (!databaseUrl) throw new Error('DATABASE_URL must be set.');
+
 export const config = {
   port: Number(process.env.PORT) || 4000,
   publicUrl: (process.env.PUBLIC_URL || 'http://localhost:4000').replace(/\/$/, ''),
-  databaseUrl: process.env.DATABASE_URL || 'postgres://outreach:outreach@localhost:5432/outreach',
+  databaseUrl,
   adminEmail: (process.env.ADMIN_EMAIL || 'admin@example.com').toLowerCase(),
   adminPassword: process.env.ADMIN_PASSWORD || 'change-me-now',
   jwtSecret: process.env.JWT_SECRET || 'dev-jwt-secret',

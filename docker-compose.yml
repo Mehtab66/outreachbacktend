@@ -1,13 +1,13 @@
+name: cold-outreach
+
 services:
   db:
     image: postgres:16
     restart: unless-stopped
     environment:
       POSTGRES_USER: outreach
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-outreach}
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in server/.env}"
       POSTGRES_DB: outreach
-    ports:
-      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -15,6 +15,12 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
   app:
     build:
@@ -25,12 +31,23 @@ services:
       - .env
     environment:
       PORT: 4000
-      DATABASE_URL: postgres://outreach:${POSTGRES_PASSWORD:-outreach}@db:5432/outreach
+      PUBLIC_URL: "${PUBLIC_URL:?Set PUBLIC_URL in server/.env}"
+      ADMIN_EMAIL: "${ADMIN_EMAIL:?Set ADMIN_EMAIL in server/.env}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in server/.env}"
+      JWT_SECRET: "${JWT_SECRET:?Set JWT_SECRET in server/.env}"
+      ENCRYPTION_KEY: "${ENCRYPTION_KEY:?Set ENCRYPTION_KEY in server/.env}"
+      DATABASE_URL: "postgres://outreach:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in server/.env}@db:5432/outreach"
+      SCHEDULER_INTERVAL_SECONDS: "${SCHEDULER_INTERVAL_SECONDS:-30}"
+      INBOX_SYNC_INTERVAL_SECONDS: "${INBOX_SYNC_INTERVAL_SECONDS:-120}"
+      DISABLE_WORKERS: "${DISABLE_WORKERS:-true}"
     depends_on:
       db:
         condition: service_healthy
-    ports:
-      - "127.0.0.1:4000:4000"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
   frontend:
     build:
@@ -41,7 +58,12 @@ services:
       app:
         condition: service_healthy
     ports:
-      - "80:80"
+      - "127.0.0.1:8081:80"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
 volumes:
   pgdata:
