@@ -2,11 +2,12 @@ import express from 'express';
 import cors from 'cors';
 import path from 'node:path';
 import fs from 'node:fs';
-import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
 import { migrate } from './migrate.js';
-import { issueToken, requireAuth } from './lib/auth.js';
+import { requireAuth, requireSuperAdmin, scopeToUser, ensureSuperAdmin } from './lib/auth.js';
+import { publicAuth, privateAuth } from './routes/auth.js';
+import adminRoutes from './routes/admin.js';
 import trackingRoutes from './routes/tracking.js';
 import mailboxRoutes from './routes/mailboxes.js';
 import contactRoutes from './routes/contacts.js';
@@ -32,22 +33,14 @@ app.get('/health', async (req, res) => {
 });
 
 // --- Auth ---
-const safeEqual = (a, b) => {
-  const x = crypto.createHash('sha256').update(String(a)).digest();
-  const y = crypto.createHash('sha256').update(String(b)).digest();
-  return crypto.timingSafeEqual(x, y);
-};
-app.post('/api/auth/login', (req, res) => {
-  const { email, password } = req.body || {};
-  if (String(email || '').toLowerCase() === config.adminEmail && safeEqual(password || '', config.adminPassword)) {
-    return res.json({ token: issueToken(config.adminEmail), email: config.adminEmail });
-  }
-  res.status(401).json({ error: 'Wrong email or password' });
-});
+app.use('/api/auth', publicAuth);   // login
+app.use('/api/auth', privateAuth);  // me, change password
 
-// --- Private API ---
-app.use('/api', requireAuth);
-app.get('/api/auth/me', (req, res) => res.json({ email: req.user.sub, public_url: config.publicUrl, workers: !config.disableWorkers }));
+// --- Super admin: accounts + overview ---
+app.use('/api/admin', requireAuth, requireSuperAdmin, adminRoutes);
+
+// --- Data API: always limited to one user's data (the super admin can only read) ---
+app.use('/api', requireAuth, scopeToUser);
 app.use('/api/mailboxes', mailboxRoutes);
 app.use('/api/contacts', contactRoutes);
 app.use('/api/campaigns', campaignRoutes);
@@ -71,6 +64,7 @@ app.use((err, req, res, next) => {
 
 async function start() {
   await migrate();
+  await ensureSuperAdmin();
   app.listen(config.port, () => {
     console.log(`[server] running on http://localhost:${config.port}`);
     console.log(`[server] tracking links use ${config.publicUrl}`);
