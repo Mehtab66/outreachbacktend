@@ -9,7 +9,8 @@ const router = Router();
 /** Add contacts to a campaign (skips unsubscribed/bounced and people already in it). Returns count added. */
 export async function enrollContacts(campaignId, contactIds) {
   if (!contactIds.length) return 0;
-  const campaign = await one('SELECT kind, brief_id FROM campaigns WHERE id=$1', [campaignId]);
+  const campaign = await one('SELECT kind, brief_id, user_id FROM campaigns WHERE id=$1', [campaignId]);
+  if (!campaign) return 0;
   const first = await one('SELECT delay_days FROM sequence_steps WHERE campaign_id=$1 AND step_number=1', [campaignId]);
   const delay = first?.delay_days || 0;
   // Personalised campaigns only accept people whose own emails you approved
@@ -19,7 +20,7 @@ export async function enrollContacts(campaignId, contactIds) {
   const { rowCount } = await query(
     `INSERT INTO enrollments (campaign_id, contact_id, next_send_at)
      SELECT $1, c.id, now() + ($3 || ' days')::interval FROM contacts c
-     WHERE c.id = ANY($2) AND c.unsubscribed_at IS NULL AND c.bounced_at IS NULL ${approvedOnly}
+     WHERE c.id = ANY($2) AND c.user_id = ${Number(campaign.user_id)} AND c.unsubscribed_at IS NULL AND c.bounced_at IS NULL ${approvedOnly}
      ON CONFLICT (campaign_id, contact_id) DO NOTHING`,
     [campaignId, contactIds, String(delay)]
   );
@@ -62,8 +63,17 @@ async function loadCampaign(id) {
   return campaign;
 }
 
+// Every /:id route only works on the current user's own campaigns
+router.param('id', async (req, res, next, id) => {
+  try {
+    const own = /^\d+$/.test(id) && (await one('SELECT id FROM campaigns WHERE id=$1 AND user_id=$2', [id, req.uid]));
+    if (!own) return res.status(404).json({ error: 'Campaign not found' });
+    next();
+  } catch (err) { next(err); }
+});
+
 router.get('/', async (req, res) => {
-  const campaigns = await many('SELECT * FROM campaigns ORDER BY created_at DESC');
+  const campaigns = await many('SELECT * FROM campaigns WHERE user_id=$1 ORDER BY created_at DESC', [req.uid]);
   for (const c of campaigns) {
     c.stats = await one(STATS_SQL, [c.id]);
     c.step_count = (await one('SELECT count(*)::int AS n FROM sequence_steps WHERE campaign_id=$1', [c.id])).n;
@@ -80,6 +90,10 @@ async function saveCampaign(client, id, b) {
   if (b.start_hour !== undefined && b.end_hour !== undefined && Number(b.end_hour) <= Number(b.start_hour)) throw new HttpError(400, 'End hour must be after start hour');
   if (b.timezone) {
     try { new Intl.DateTimeFormat('en-US', { timeZone: b.timezone }); } catch { throw new HttpError(400, `Unknown timezone ${b.timezone}`); }
+  }
+  if (b.brief_id) {
+    const ok = (await client.query('SELECT 1 FROM briefs WHERE id=$1 AND user_id=(SELECT user_id FROM campaigns WHERE id=$2)', [b.brief_id, id])).rowCount;
+    if (!ok) throw new HttpError(400, 'Brief not found');
   }
   if (sets.length) await client.query(`UPDATE campaigns SET ${sets.join(', ')}, updated_at=now() WHERE id=$1`, vals);
 
@@ -101,7 +115,7 @@ async function saveCampaign(client, id, b) {
   }
   if (Array.isArray(b.mailbox_ids)) {
     await client.query('DELETE FROM campaign_mailboxes WHERE campaign_id=$1', [id]);
-    for (const mid of b.mailbox_ids) await client.query('INSERT INTO campaign_mailboxes VALUES ($1,$2) ON CONFLICT DO NOTHING', [id, mid]);
+    await client.query(`INSERT INTO campaign_mailboxes SELECT $1, m.id FROM mailboxes m WHERE m.id = ANY($2) AND m.user_id = (SELECT user_id FROM campaigns WHERE id=$1) ON CONFLICT DO NOTHING`, [id, b.mailbox_ids.map(Number)]);
   }
 }
 
@@ -109,7 +123,7 @@ router.post('/', async (req, res) => {
   const b = req.body || {};
   if (!b.name) throw new HttpError(400, 'Campaign name is required');
   const id = await tx(async (c) => {
-    const { rows: [row] } = await c.query('INSERT INTO campaigns (name) VALUES ($1) RETURNING id', [b.name]);
+    const { rows: [row] } = await c.query('INSERT INTO campaigns (name, user_id) VALUES ($1,$2) RETURNING id', [b.name, req.uid]);
     await saveCampaign(c, row.id, b);
     return row.id;
   });
@@ -171,8 +185,8 @@ router.post('/:id/pause', async (req, res) => {
 router.post('/:id/enroll', async (req, res) => {
   const c = await loadCampaign(req.params.id);
   let ids = (req.body.contact_ids || []).map(Number);
-  if (req.body.tag) ids = ids.concat((await many('SELECT id FROM contacts WHERE $1 = ANY(tags)', [req.body.tag])).map((r) => r.id));
-  if (req.body.all) ids = (await many('SELECT id FROM contacts')).map((r) => r.id);
+  if (req.body.tag) ids = ids.concat((await many('SELECT id FROM contacts WHERE $1 = ANY(tags) AND user_id=$2', [req.body.tag, req.uid])).map((r) => r.id));
+  if (req.body.all) ids = (await many('SELECT id FROM contacts WHERE user_id=$1', [req.uid])).map((r) => r.id);
   if (req.body.approved_drafts && c.brief_id) ids = ids.concat((await many(`SELECT contact_id AS id FROM contact_drafts WHERE brief_id=$1 AND status='approved'`, [c.brief_id])).map((r) => r.id));
   const added = await enrollContacts(c.id, [...new Set(ids)]);
   if (c.status === 'completed' && added) await query(`UPDATE campaigns SET status='active' WHERE id=$1`, [c.id]);
@@ -305,7 +319,7 @@ async function previewData(campaignId, stepNumber, contactId) {
     contactId = d.contact_id;
   }
   const contact = contactId
-    ? await one('SELECT * FROM contacts WHERE id=$1', [contactId])
+    ? await one('SELECT * FROM contacts WHERE id=$1 AND user_id=(SELECT user_id FROM campaigns WHERE id=$2)', [contactId, campaignId])
     : await one('SELECT c.* FROM contacts c JOIN enrollments e ON e.contact_id=c.id WHERE e.campaign_id=$1 ORDER BY e.id LIMIT 1', [campaignId]);
   const mailbox = await one('SELECT m.* FROM mailboxes m JOIN campaign_mailboxes cm ON cm.mailbox_id=m.id WHERE cm.campaign_id=$1 LIMIT 1', [campaignId]);
   const sample = contact || { first_name: 'Alex', last_name: 'Doe', company: 'Acme Inc', email: 'alex@acme.com', title: 'Founder', custom: {} };

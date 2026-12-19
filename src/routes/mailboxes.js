@@ -48,7 +48,7 @@ function clean(body, existing) {
 }
 
 router.get('/', async (req, res) => {
-  res.json((await many(`${SELECT} ORDER BY m.id`)).map(withLimit));
+  res.json((await many(`${SELECT} WHERE m.user_id=$1 ORDER BY m.id`, [req.uid])).map(withLimit));
 });
 
 router.post('/', async (req, res) => {
@@ -58,15 +58,15 @@ router.post('/', async (req, res) => {
   const smtpPass = encrypt(req.body.smtp_password || password);
   const imapPass = encrypt(req.body.imap_password || password);
   const row = await one(
-    `INSERT INTO mailboxes (name,email,from_name,signature,smtp_host,smtp_port,smtp_secure,smtp_user,smtp_pass_enc,imap_host,imap_port,imap_secure,imap_user,imap_pass_enc,daily_limit,min_gap_seconds,ramp_enabled,ramp_start,ramp_step,is_active)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) RETURNING id`,
-    [d.name, d.email, d.from_name, d.signature, d.smtp_host, d.smtp_port, d.smtp_secure, d.smtp_user, smtpPass, d.imap_host, d.imap_port, d.imap_secure, d.imap_user, imapPass, d.daily_limit, d.min_gap_seconds, d.ramp_enabled, d.ramp_start, d.ramp_step, d.is_active]
+    `INSERT INTO mailboxes (name,email,from_name,signature,smtp_host,smtp_port,smtp_secure,smtp_user,smtp_pass_enc,imap_host,imap_port,imap_secure,imap_user,imap_pass_enc,daily_limit,min_gap_seconds,ramp_enabled,ramp_start,ramp_step,is_active,user_id)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) RETURNING id`,
+    [d.name, d.email, d.from_name, d.signature, d.smtp_host, d.smtp_port, d.smtp_secure, d.smtp_user, smtpPass, d.imap_host, d.imap_port, d.imap_secure, d.imap_user, imapPass, d.daily_limit, d.min_gap_seconds, d.ramp_enabled, d.ramp_start, d.ramp_step, d.is_active, req.uid]
   ).catch((e) => { if (e.code === '23505') throw new HttpError(409, 'A mailbox with this email already exists'); throw e; });
   res.status(201).json(withLimit(await one(`${SELECT} WHERE m.id=$1`, [row.id])));
 });
 
 router.put('/:id', async (req, res) => {
-  const existing = await one('SELECT * FROM mailboxes WHERE id=$1', [req.params.id]);
+  const existing = await one('SELECT * FROM mailboxes WHERE id=$1 AND user_id=$2', [req.params.id, req.uid]);
   if (!existing) throw new HttpError(404, 'Mailbox not found');
   const d = clean(req.body, existing);
   const pw = req.body.password;
@@ -82,12 +82,12 @@ router.put('/:id', async (req, res) => {
 });
 
 router.delete('/:id', async (req, res) => {
-  await query('DELETE FROM mailboxes WHERE id=$1', [req.params.id]);
+  await query('DELETE FROM mailboxes WHERE id=$1 AND user_id=$2', [req.params.id, req.uid]);
   res.json({ ok: true });
 });
 
 router.post('/:id/test', async (req, res) => {
-  const mb = await one('SELECT * FROM mailboxes WHERE id=$1', [req.params.id]);
+  const mb = await one('SELECT * FROM mailboxes WHERE id=$1 AND user_id=$2', [req.params.id, req.uid]);
   if (!mb) throw new HttpError(404, 'Mailbox not found');
   const result = await testMailbox(mb);
   await query('UPDATE mailboxes SET last_error=$2 WHERE id=$1', [mb.id,
@@ -96,7 +96,7 @@ router.post('/:id/test', async (req, res) => {
 });
 
 router.post('/:id/sync', async (req, res) => {
-  const mb = await one('SELECT * FROM mailboxes WHERE id=$1', [req.params.id]);
+  const mb = await one('SELECT * FROM mailboxes WHERE id=$1 AND user_id=$2', [req.params.id, req.uid]);
   if (!mb) throw new HttpError(404, 'Mailbox not found');
   try {
     const processed = await syncMailbox(mb);
@@ -108,7 +108,7 @@ router.post('/:id/sync', async (req, res) => {
 });
 
 router.post('/:id/send-test', async (req, res) => {
-  const mb = await one('SELECT * FROM mailboxes WHERE id=$1', [req.params.id]);
+  const mb = await one('SELECT * FROM mailboxes WHERE id=$1 AND user_id=$2', [req.params.id, req.uid]);
   if (!mb) throw new HttpError(404, 'Mailbox not found');
   if (!req.body.to) throw new HttpError(400, 'to is required');
   const { html, text } = buildEmail({ body: 'This is a test email from your outreach system. If you can read this, sending works.', signature: mb.signature, tracking: false });

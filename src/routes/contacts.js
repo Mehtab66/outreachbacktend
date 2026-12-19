@@ -50,8 +50,8 @@ const STATUS_FILTER = {
 router.get('/', async (req, res) => {
   const page = Math.max(1, Number(req.query.page) || 1);
   const limit = Math.min(200, Number(req.query.limit) || 50);
-  const params = [];
-  const where = [STATUS_FILTER[req.query.status] || 'TRUE'];
+  const params = [req.uid];
+  const where = ['c.user_id=$1', STATUS_FILTER[req.query.status] || 'TRUE'];
   if (req.query.search) {
     params.push(`%${req.query.search}%`);
     where.push(`(c.email ILIKE $${params.length} OR c.first_name ILIKE $${params.length} OR c.last_name ILIKE $${params.length} OR c.company ILIKE $${params.length})`);
@@ -74,7 +74,7 @@ router.get('/', async (req, res) => {
 });
 
 router.get('/tags', async (req, res) => {
-  res.json((await many(`SELECT DISTINCT unnest(tags) AS tag FROM contacts ORDER BY 1`)).map((r) => r.tag));
+  res.json((await many(`SELECT DISTINCT unnest(tags) AS tag FROM contacts WHERE user_id=$1 ORDER BY 1`, [req.uid])).map((r) => r.tag));
 });
 
 router.post('/', async (req, res) => {
@@ -82,9 +82,9 @@ router.post('/', async (req, res) => {
   const email = String(b.email || '').trim().toLowerCase();
   if (!EMAIL_RE.test(email)) throw new HttpError(400, 'Valid email is required');
   const row = await one(
-    `INSERT INTO contacts (email, first_name, last_name, company, title, website, phone, custom, tags)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
-    [email, b.first_name || '', b.last_name || '', b.company || '', b.title || '', b.website || '', b.phone || '', b.custom || {}, b.tags || []]
+    `INSERT INTO contacts (email, first_name, last_name, company, title, website, phone, custom, tags, user_id)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+    [email, b.first_name || '', b.last_name || '', b.company || '', b.title || '', b.website || '', b.phone || '', b.custom || {}, b.tags || [], req.uid]
   ).catch((e) => { if (e.code === '23505') throw new HttpError(409, 'This email is already in your contacts'); throw e; });
   res.status(201).json(row);
 });
@@ -110,9 +110,9 @@ router.post('/import', upload.single('file'), async (req, res) => {
       if (seen.has(email)) { result.duplicates_in_file++; continue; }
       seen.add(email);
       const { rows: [row] } = await c.query(
-        `INSERT INTO contacts (email, first_name, last_name, company, title, website, phone, custom, tags)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-         ON CONFLICT ((lower(email))) DO UPDATE SET
+        `INSERT INTO contacts (email, first_name, last_name, company, title, website, phone, custom, tags, user_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+         ON CONFLICT (user_id, (lower(email))) DO UPDATE SET
            first_name = COALESCE(NULLIF(EXCLUDED.first_name,''), contacts.first_name),
            last_name  = COALESCE(NULLIF(EXCLUDED.last_name,''),  contacts.last_name),
            company    = COALESCE(NULLIF(EXCLUDED.company,''),    contacts.company),
@@ -122,19 +122,22 @@ router.post('/import', upload.single('file'), async (req, res) => {
            custom     = contacts.custom || EXCLUDED.custom,
            tags       = ARRAY(SELECT DISTINCT unnest(contacts.tags || EXCLUDED.tags))
          RETURNING id, (xmax = 0) AS inserted`,
-        [email, r.first_name || '', r.last_name || '', r.company || '', r.title || '', r.website || '', r.phone || '', r.custom, tags]
+        [email, r.first_name || '', r.last_name || '', r.company || '', r.title || '', r.website || '', r.phone || '', r.custom, tags, req.uid]
       );
       row.inserted ? result.created++ : result.updated++;
       ids.push(row.id);
     }
   });
 
-  if (req.body.campaign_id) result.enrolled = await enrollContacts(Number(req.body.campaign_id), ids);
+  if (req.body.campaign_id) {
+    const camp = await one('SELECT id FROM campaigns WHERE id=$1 AND user_id=$2', [Number(req.body.campaign_id), req.uid]);
+    if (camp) result.enrolled = await enrollContacts(camp.id, ids);
+  }
   res.json(result);
 });
 
 router.get('/:id', async (req, res) => {
-  const contact = await one('SELECT * FROM contacts WHERE id=$1', [req.params.id]);
+  const contact = await one('SELECT * FROM contacts WHERE id=$1 AND user_id=$2', [req.params.id, req.uid]);
   if (!contact) throw new HttpError(404, 'Contact not found');
   const [enrollments, messages, events, replies] = await Promise.all([
     many(`SELECT e.*, c.name AS campaign_name, mb.email AS mailbox_email,
@@ -157,14 +160,15 @@ router.put('/:id', async (req, res) => {
   const row = await one(
     `UPDATE contacts SET first_name=COALESCE($2,first_name), last_name=COALESCE($3,last_name), company=COALESCE($4,company),
        title=COALESCE($5,title), website=COALESCE($6,website), phone=COALESCE($7,phone), custom=COALESCE($8,custom), tags=COALESCE($9,tags)
-     WHERE id=$1 RETURNING *`,
-    [req.params.id, b.first_name, b.last_name, b.company, b.title, b.website, b.phone, b.custom, b.tags]
+     WHERE id=$1 AND user_id=$10 RETURNING *`,
+    [req.params.id, b.first_name, b.last_name, b.company, b.title, b.website, b.phone, b.custom, b.tags, req.uid]
   );
   if (!row) throw new HttpError(404, 'Contact not found');
   res.json(row);
 });
 
 router.post('/:id/unsubscribe', async (req, res) => {
+  if (!(await one('SELECT id FROM contacts WHERE id=$1 AND user_id=$2', [req.params.id, req.uid]))) throw new HttpError(404, 'Contact not found');
   await tx(async (c) => {
     await c.query('UPDATE contacts SET unsubscribed_at=COALESCE(unsubscribed_at, now()) WHERE id=$1', [req.params.id]);
     await c.query(`UPDATE enrollments SET status='unsubscribed', next_send_at=NULL WHERE contact_id=$1 AND status IN ('active','paused')`, [req.params.id]);
@@ -174,18 +178,18 @@ router.post('/:id/unsubscribe', async (req, res) => {
 });
 
 router.post('/:id/resubscribe', async (req, res) => {
-  await query('UPDATE contacts SET unsubscribed_at=NULL WHERE id=$1', [req.params.id]);
+  await query('UPDATE contacts SET unsubscribed_at=NULL WHERE id=$1 AND user_id=$2', [req.params.id, req.uid]);
   res.json({ ok: true });
 });
 
 router.post('/bulk-delete', async (req, res) => {
   const ids = (req.body.ids || []).map(Number).filter(Boolean);
-  await query('DELETE FROM contacts WHERE id = ANY($1)', [ids]);
-  res.json({ ok: true, deleted: ids.length });
+  const { rowCount } = await query('DELETE FROM contacts WHERE id = ANY($1) AND user_id=$2', [ids, req.uid]);
+  res.json({ ok: true, deleted: rowCount });
 });
 
 router.delete('/:id', async (req, res) => {
-  await query('DELETE FROM contacts WHERE id=$1', [req.params.id]);
+  await query('DELETE FROM contacts WHERE id=$1 AND user_id=$2', [req.params.id, req.uid]);
   res.json({ ok: true });
 });
 

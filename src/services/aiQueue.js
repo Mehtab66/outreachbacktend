@@ -115,14 +115,19 @@ export async function recoverStuckJobs() {
 }
 
 /** Tokens + searches used, and an estimated cost in USD (based on xAI's public prices, may change). */
-export async function aiUsage(days = 30) {
+export async function aiUsage(days = 30, uid = null) {
+  // ai_jobs point at a company or a draft; count only the ones owned by this user
+  const own = uid
+    ? `AND ((type='research_company' AND ref_id IN (SELECT id FROM companies WHERE user_id=${Number(uid)}))
+          OR (type='write_emails' AND ref_id IN (SELECT id FROM contact_drafts WHERE user_id=${Number(uid)})))`
+    : '';
   const u = await one(
     `SELECT coalesce(sum(input_tokens),0)::bigint AS input_tokens, coalesce(sum(output_tokens),0)::bigint AS output_tokens,
             coalesce(sum(search_calls),0)::int AS search_calls,
             count(*) FILTER (WHERE type='research_company' AND status='done')::int AS researched,
             count(*) FILTER (WHERE type='write_emails' AND status='done')::int AS written,
             count(*) FILTER (WHERE status IN ('queued','running'))::int AS pending
-     FROM ai_jobs WHERE created_at >= now() - ($1 || ' days')::interval`, [String(days)]);
+     FROM ai_jobs WHERE created_at >= now() - ($1 || ' days')::interval ${own}`, [String(days)]);
   // Rough estimate: research model $2/$6 per 1M tokens, writing ~$1.25/$2.50, search $0.005 each. Use the higher rate to be safe.
   u.estimated_cost_usd = Number(((u.input_tokens * 2 + u.output_tokens * 6) / 1e6 + u.search_calls * 0.005).toFixed(2));
   return u;
