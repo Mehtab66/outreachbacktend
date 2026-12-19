@@ -41,7 +41,10 @@ async function loadCampaign(id) {
   const campaign = await one('SELECT * FROM campaigns WHERE id=$1', [id]);
   if (!campaign) throw new HttpError(404, 'Campaign not found');
   campaign.steps = await many('SELECT * FROM sequence_steps WHERE campaign_id=$1 ORDER BY step_number', [id]);
-  campaign.mailbox_ids = (await many('SELECT mailbox_id FROM campaign_mailboxes WHERE campaign_id=$1', [id])).map((r) => r.mailbox_id);
+  campaign.mailboxes = await many(
+    `SELECT m.id, m.email, m.from_name, m.name, m.is_active, m.last_error FROM mailboxes m
+     JOIN campaign_mailboxes cm ON cm.mailbox_id=m.id WHERE cm.campaign_id=$1 ORDER BY m.id`, [id]);
+  campaign.mailbox_ids = campaign.mailboxes.map((m) => m.id);
   campaign.stats = await one(STATS_SQL, [id]);
   return campaign;
 }
@@ -55,7 +58,7 @@ router.get('/', async (req, res) => {
   res.json(campaigns);
 });
 
-const SETTINGS = ['name', 'timezone', 'send_days', 'start_hour', 'end_hour', 'track_opens', 'track_clicks', 'stop_on_reply', 'include_unsubscribe', 'unsubscribe_text', 'max_bounce_rate'];
+const SETTINGS = ['name', 'description', 'timezone', 'send_days', 'start_hour', 'end_hour', 'track_opens', 'track_clicks', 'stop_on_reply', 'include_unsubscribe', 'unsubscribe_text', 'max_bounce_rate'];
 
 async function saveCampaign(client, id, b) {
   const sets = [];
@@ -202,6 +205,59 @@ router.post('/:id/enrollments/:eid/:action', async (req, res) => {
     if (e) await logEvent('reply', { enrollmentId: Number(eid), campaignId: Number(id), contactId: e.contact_id, meta: { manual: true } });
   } else throw new HttpError(400, 'Unknown action');
   res.json({ ok: true });
+});
+
+/* ---------- Every email this campaign has sent ---------- */
+const MESSAGE_FILTERS = {
+  all: 'TRUE',
+  sent: `m.status='sent'`,
+  opened: 'm.first_opened_at IS NOT NULL',
+  not_opened: `m.status='sent' AND m.first_opened_at IS NULL`,
+  clicked: 'm.first_clicked_at IS NOT NULL',
+  replied: 'm.replied_at IS NOT NULL',
+  bounced: `m.status='bounced'`,
+  failed: `m.status='failed'`,
+};
+
+router.get('/:id/messages', async (req, res) => {
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const limit = Math.min(200, Number(req.query.limit) || 50);
+  const params = [req.params.id];
+  const where = ['m.campaign_id=$1', `m.status <> 'queued'`];
+  if (req.query.step) { params.push(Number(req.query.step)); where.push(`m.step_number=$${params.length}`); }
+  if (req.query.search) {
+    params.push(`%${req.query.search}%`);
+    where.push(`(m.to_email ILIKE $${params.length} OR c.first_name ILIKE $${params.length} OR c.last_name ILIKE $${params.length} OR c.company ILIKE $${params.length} OR m.subject ILIKE $${params.length})`);
+  }
+  const base = where.join(' AND ');
+  const counts = await one(
+    `SELECT ${Object.entries(MESSAGE_FILTERS).map(([k, f]) => `count(*) FILTER (WHERE ${f})::int AS ${k}`).join(', ')}
+     FROM messages m LEFT JOIN contacts c ON c.id=m.contact_id WHERE ${base}`, params);
+  const w = `${base} AND ${MESSAGE_FILTERS[req.query.status] || 'TRUE'}`;
+  const total = (await one(`SELECT count(*)::int AS n FROM messages m LEFT JOIN contacts c ON c.id=m.contact_id WHERE ${w}`, params)).n;
+  params.push(limit, (page - 1) * limit);
+  const rows = await many(
+    `SELECT m.id, m.step_number, m.subject, m.to_email, m.status, m.error, m.sent_at, m.open_count, m.first_opened_at, m.last_opened_at,
+            m.click_count, m.first_clicked_at, m.replied_at, m.bounced_at, m.bounce_type, m.bounce_reason,
+            m.contact_id, c.first_name, c.last_name, c.company, mb.email AS mailbox_email
+     FROM messages m LEFT JOIN contacts c ON c.id=m.contact_id LEFT JOIN mailboxes mb ON mb.id=m.mailbox_id
+     WHERE ${w} ORDER BY m.sent_at DESC NULLS LAST, m.created_at DESC
+     LIMIT $${params.length - 1} OFFSET $${params.length}`, params);
+  res.json({ rows, total, page, limit, counts });
+});
+
+/* ---------- One email: full content + everything that happened to it ---------- */
+router.get('/:id/messages/:mid', async (req, res) => {
+  const message = await one(
+    `SELECT m.*, c.first_name, c.last_name, c.company, mb.email AS mailbox_email, mb.from_name
+     FROM messages m LEFT JOIN contacts c ON c.id=m.contact_id LEFT JOIN mailboxes mb ON mb.id=m.mailbox_id
+     WHERE m.id=$1 AND m.campaign_id=$2`, [req.params.mid, req.params.id]);
+  if (!message) throw new HttpError(404, 'Email not found');
+  const events = await many(
+    `SELECT id, type, meta, ip, user_agent, created_at FROM events
+     WHERE message_id=$1 AND NOT (type='open' AND meta ? 'suspected_bot') ORDER BY created_at`, [message.id]);
+  const replies = await many('SELECT id, subject, body_text, is_auto_reply, received_at FROM replies WHERE message_id=$1 ORDER BY received_at', [message.id]);
+  res.json({ message, events, replies });
 });
 
 async function previewData(campaignId, stepNumber, contactId) {
