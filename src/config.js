@@ -14,6 +14,15 @@ export const config = {
   schedulerIntervalMs: (Number(process.env.SCHEDULER_INTERVAL_SECONDS) || 30) * 1000,
   inboxSyncIntervalMs: (Number(process.env.INBOX_SYNC_INTERVAL_SECONDS) || 120) * 1000,
   disableWorkers: process.env.DISABLE_WORKERS === 'true',
+  // --- AI (xAI Grok) ---
+  // XAI_API_KEY=mock gives fake AI answers so you can try the flow without paying.
+  xaiApiKey: process.env.XAI_API_KEY || '',
+  xaiBaseUrl: (process.env.XAI_BASE_URL || 'https://api.grok.com/v1').replace(/\/$/, ''),
+  xaiResearchModel: process.env.XAI_RESEARCH_MODEL || 'grok-4.7',
+  xaiWritingModel: process.env.XAI_WRITING_MODEL || 'grok-4.20-0309-non-reasoning',
+  aiConcurrency: Math.max(1, Number(process.env.AI_CONCURRENCY) || 2),
+  // AI jobs never send email, so they have their own switch, separate from DISABLE_WORKERS
+  disableAiWorker: process.env.DISABLE_AI_WORKER === 'true',
 };
 
 if (config.jwtSecret === 'dev-jwt-secret' || config.encryptionKey === 'dev-encryption-key') {
