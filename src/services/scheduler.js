@@ -62,6 +62,18 @@ async function bounceGuard(campaign) {
 
 export async function sendStep({ campaign, steps, step, enrollment, mailbox }) {
   const contact = await one('SELECT * FROM contacts WHERE id=$1', [enrollment.contact_id]);
+  if (campaign.kind === 'personalized') {
+    // Use this person's own approved emails instead of the shared template
+    const draft = await one(`SELECT steps FROM contact_drafts WHERE contact_id=$1 AND brief_id=$2 AND status='approved'`, [contact.id, campaign.brief_id]);
+    const own = draft?.steps?.[step.step_number - 1];
+    if (!own) {
+      const done = draft && step.step_number > 1;
+      await query(`UPDATE enrollments SET status=$2, next_send_at=NULL WHERE id=$1`, [enrollment.id, done ? 'completed' : 'failed']);
+      if (!done) await logEvent('failed', { enrollmentId: enrollment.id, campaignId: campaign.id, contactId: contact.id, meta: { error: 'No approved personal emails for this contact' } });
+      return { ok: false, error: 'no approved draft' };
+    }
+    step = { ...step, subject: own.subject || step.subject, body: own.body };
+  }
   const id = crypto.randomUUID();
   const domain = mailbox.email.split('@')[1];
   const messageIdHeader = `<${id}@${domain}>`;

@@ -12,6 +12,8 @@ import mailboxRoutes from './routes/mailboxes.js';
 import contactRoutes from './routes/contacts.js';
 import campaignRoutes from './routes/campaigns.js';
 import statsRoutes from './routes/stats.js';
+import aiRoutes from './routes/ai.js';
+import { aiTick, recoverStuckJobs } from './services/aiQueue.js';
 import { tick } from './services/scheduler.js';
 import { syncAll } from './services/inbox.js';
 import { pool } from './db.js';
@@ -49,6 +51,7 @@ app.get('/api/auth/me', (req, res) => res.json({ email: req.user.sub, public_url
 app.use('/api/mailboxes', mailboxRoutes);
 app.use('/api/contacts', contactRoutes);
 app.use('/api/campaigns', campaignRoutes);
+app.use('/api/ai', aiRoutes);
 app.use('/api', statsRoutes);
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 
@@ -79,7 +82,14 @@ async function start() {
     setTimeout(() => syncAll().catch(() => {}), 8000);
     console.log(`[workers] sending every ${config.schedulerIntervalMs / 1000}s, checking inboxes every ${config.inboxSyncIntervalMs / 1000}s`);
   } else {
-    console.log('[workers] disabled (DISABLE_WORKERS=true)');
+    console.log('[workers] sending and inbox sync disabled (DISABLE_WORKERS=true)');
+  }
+  // AI research/writing jobs never send email, so they run unless DISABLE_AI_WORKER=true.
+  // Several app containers can run them safely: each job is claimed with FOR UPDATE SKIP LOCKED.
+  console.log(`[ai] ${config.xaiApiKey ? (config.xaiApiKey === 'mock' ? 'MOCK mode (fake answers)' : `Grok ready (research: ${config.xaiResearchModel}, writing: ${config.xaiWritingModel})`) : 'not set up (add XAI_API_KEY to .env)'}${config.disableAiWorker ? ', AI worker disabled' : ''}`);
+  if (!config.disableAiWorker) {
+    await recoverStuckJobs();
+    setInterval(() => aiTick().catch((e) => console.error('[ai]', e)), 3000);
   }
 }
 

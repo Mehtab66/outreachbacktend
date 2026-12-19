@@ -9,12 +9,17 @@ const router = Router();
 /** Add contacts to a campaign (skips unsubscribed/bounced and people already in it). Returns count added. */
 export async function enrollContacts(campaignId, contactIds) {
   if (!contactIds.length) return 0;
+  const campaign = await one('SELECT kind, brief_id FROM campaigns WHERE id=$1', [campaignId]);
   const first = await one('SELECT delay_days FROM sequence_steps WHERE campaign_id=$1 AND step_number=1', [campaignId]);
   const delay = first?.delay_days || 0;
+  // Personalised campaigns only accept people whose own emails you approved
+  const approvedOnly = campaign?.kind === 'personalized'
+    ? `AND EXISTS (SELECT 1 FROM contact_drafts d WHERE d.contact_id=c.id AND d.brief_id=${Number(campaign.brief_id) || 0} AND d.status='approved')`
+    : '';
   const { rowCount } = await query(
     `INSERT INTO enrollments (campaign_id, contact_id, next_send_at)
      SELECT $1, c.id, now() + ($3 || ' days')::interval FROM contacts c
-     WHERE c.id = ANY($2) AND c.unsubscribed_at IS NULL AND c.bounced_at IS NULL
+     WHERE c.id = ANY($2) AND c.unsubscribed_at IS NULL AND c.bounced_at IS NULL ${approvedOnly}
      ON CONFLICT (campaign_id, contact_id) DO NOTHING`,
     [campaignId, contactIds, String(delay)]
   );
@@ -46,6 +51,14 @@ async function loadCampaign(id) {
      JOIN campaign_mailboxes cm ON cm.mailbox_id=m.id WHERE cm.campaign_id=$1 ORDER BY m.id`, [id]);
   campaign.mailbox_ids = campaign.mailboxes.map((m) => m.id);
   campaign.stats = await one(STATS_SQL, [id]);
+  campaign.brief = campaign.brief_id ? await one('SELECT id, name FROM briefs WHERE id=$1', [campaign.brief_id]) : null;
+  if (campaign.kind === 'personalized') {
+    // Approved personal emails for this brief that are not in this campaign yet
+    campaign.approved_waiting = (await one(
+      `SELECT count(*)::int AS n FROM contact_drafts d WHERE d.brief_id=$1 AND d.status='approved'
+         AND NOT EXISTS (SELECT 1 FROM enrollments e WHERE e.campaign_id=$2 AND e.contact_id=d.contact_id)`,
+      [campaign.brief_id, id])).n;
+  }
   return campaign;
 }
 
@@ -58,7 +71,7 @@ router.get('/', async (req, res) => {
   res.json(campaigns);
 });
 
-const SETTINGS = ['name', 'description', 'timezone', 'send_days', 'start_hour', 'end_hour', 'track_opens', 'track_clicks', 'stop_on_reply', 'include_unsubscribe', 'unsubscribe_text', 'max_bounce_rate'];
+const SETTINGS = ['name', 'description', 'brief_id', 'timezone', 'send_days', 'start_hour', 'end_hour', 'track_opens', 'track_clicks', 'stop_on_reply', 'include_unsubscribe', 'unsubscribe_text', 'max_bounce_rate'];
 
 async function saveCampaign(client, id, b) {
   const sets = [];
@@ -71,8 +84,13 @@ async function saveCampaign(client, id, b) {
   if (sets.length) await client.query(`UPDATE campaigns SET ${sets.join(', ')}, updated_at=now() WHERE id=$1`, vals);
 
   if (Array.isArray(b.steps)) {
-    b.steps.forEach((s, i) => { if (!String(s.body || '').trim()) throw new HttpError(400, `Step ${i + 1} has no body`); });
-    if (b.steps[0] && !String(b.steps[0].subject || '').trim()) throw new HttpError(400, 'The first email needs a subject');
+    const kind = (await client.query('SELECT kind FROM campaigns WHERE id=$1', [id])).rows[0]?.kind;
+    // Emails written by AI must be reviewed and approved before the campaign can launch
+    if (b.ai_written && kind !== 'personalized') await client.query(`UPDATE campaigns SET sequence_review='pending', sequence_approved_at=NULL WHERE id=$1`, [id]);
+    if (kind !== 'personalized') {
+      b.steps.forEach((s, i) => { if (!String(s.body || '').trim()) throw new HttpError(400, `Step ${i + 1} has no body`); });
+      if (b.steps[0] && !String(b.steps[0].subject || '').trim()) throw new HttpError(400, 'The first email needs a subject');
+    }
     await client.query('DELETE FROM sequence_steps WHERE campaign_id=$1', [id]);
     for (const [i, s] of b.steps.entries()) {
       await client.query(
@@ -125,9 +143,18 @@ router.delete('/:id', async (req, res) => {
   res.json({ ok: true });
 });
 
+router.post('/:id/approve-sequence', async (req, res) => {
+  const c = await loadCampaign(req.params.id);
+  if (!c.steps.length) throw new HttpError(400, 'There are no emails to approve');
+  await query(`UPDATE campaigns SET sequence_review='approved', sequence_approved_at=now(), updated_at=now() WHERE id=$1`, [c.id]);
+  await logEvent('sequence_approved', { campaignId: c.id });
+  res.json(await loadCampaign(c.id));
+});
+
 router.post('/:id/start', async (req, res) => {
   const c = await loadCampaign(req.params.id);
   if (!c.steps.length) throw new HttpError(400, 'Add at least one email to the sequence first');
+  if (c.sequence_review === 'pending') throw new HttpError(400, 'The AI wrote these emails. Review and approve them on the Emails tab before launching.');
   if (!c.mailbox_ids.length) throw new HttpError(400, 'Pick at least one mailbox to send from');
   if (!c.stats.enrolled) throw new HttpError(400, 'Add some contacts to this campaign first');
   await query(`UPDATE campaigns SET status='active', paused_reason=NULL, updated_at=now() WHERE id=$1`, [c.id]);
@@ -146,6 +173,7 @@ router.post('/:id/enroll', async (req, res) => {
   let ids = (req.body.contact_ids || []).map(Number);
   if (req.body.tag) ids = ids.concat((await many('SELECT id FROM contacts WHERE $1 = ANY(tags)', [req.body.tag])).map((r) => r.id));
   if (req.body.all) ids = (await many('SELECT id FROM contacts')).map((r) => r.id);
+  if (req.body.approved_drafts && c.brief_id) ids = ids.concat((await many(`SELECT contact_id AS id FROM contact_drafts WHERE brief_id=$1 AND status='approved'`, [c.brief_id])).map((r) => r.id));
   const added = await enrollContacts(c.id, [...new Set(ids)]);
   if (c.status === 'completed' && added) await query(`UPDATE campaigns SET status='active' WHERE id=$1`, [c.id]);
   res.json({ added });
@@ -261,8 +289,21 @@ router.get('/:id/messages/:mid', async (req, res) => {
 });
 
 async function previewData(campaignId, stepNumber, contactId) {
-  const step = await one('SELECT * FROM sequence_steps WHERE campaign_id=$1 AND step_number=$2', [campaignId, stepNumber || 1]);
+  let step = await one('SELECT * FROM sequence_steps WHERE campaign_id=$1 AND step_number=$2', [campaignId, stepNumber || 1]);
   if (!step) throw new HttpError(404, 'Step not found');
+  const camp = await one('SELECT kind, brief_id FROM campaigns WHERE id=$1', [campaignId]);
+  if (camp?.kind === 'personalized') {
+    const d = contactId
+      ? await one(`SELECT steps, contact_id FROM contact_drafts WHERE contact_id=$1 AND brief_id=$2 AND status='approved'`, [contactId, camp.brief_id])
+      : (await one(`SELECT d.steps, d.contact_id FROM contact_drafts d JOIN enrollments e ON e.contact_id=d.contact_id AND e.campaign_id=$1
+                    WHERE d.brief_id=$2 AND d.status='approved' ORDER BY e.id LIMIT 1`, [campaignId, camp.brief_id]))
+        || (await one(`SELECT steps, contact_id FROM contact_drafts WHERE brief_id=$1 AND status='approved' ORDER BY id LIMIT 1`, [camp.brief_id]));
+    if (!d) throw new HttpError(404, 'No approved personal emails in this campaign yet');
+    const ds = d.steps[(stepNumber || 1) - 1];
+    if (!ds) throw new HttpError(404, 'This contact has no email for this step');
+    step = { ...step, subject: ds.subject, body: ds.body };
+    contactId = d.contact_id;
+  }
   const contact = contactId
     ? await one('SELECT * FROM contacts WHERE id=$1', [contactId])
     : await one('SELECT c.* FROM contacts c JOIN enrollments e ON e.contact_id=c.id WHERE e.campaign_id=$1 ORDER BY e.id LIMIT 1', [campaignId]);
