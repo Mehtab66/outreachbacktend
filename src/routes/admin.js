@@ -1,7 +1,7 @@
 // Super admin only: manage accounts and see an overview of everyone. Never changes users' data.
 import { Router } from 'express';
-import { many, one, query } from '../db.js';
-import { HttpError, hashPassword, validatePassword, tempPassword, publicUser } from '../lib/auth.js';
+import { many, one, query, tx } from '../db.js';
+import { HttpError, hashPassword, validatePassword, tempPassword, publicUser, OWNED_TABLES } from '../lib/auth.js';
 import { EMAIL_RE } from '../lib/fields.js';
 
 const router = Router();
@@ -50,6 +50,34 @@ router.get('/overview', async (req, res) => {
   res.json({ days, totals, users, series, activity });
 });
 
+// Data made before accounts existed sits with the super admin, who can only view it.
+// It can be handed over once, in full, to a user account that will manage it.
+const legacyCounts = (uid) => one(
+  `SELECT (SELECT count(*) FROM campaigns WHERE user_id=$1) AS campaigns,
+          (SELECT count(*) FROM contacts WHERE user_id=$1) AS contacts,
+          (SELECT count(*) FROM mailboxes WHERE user_id=$1) AS mailboxes`, [uid]);
+
+router.get('/legacy', async (req, res) => {
+  const c = await legacyCounts(req.user.id);
+  res.json({ ...c, has_data: c.campaigns + c.contacts + c.mailboxes > 0 });
+});
+
+async function handOver(fromId, toId) {
+  await tx(async (client) => {
+    for (const t of OWNED_TABLES) await client.query(`UPDATE ${t} SET user_id=$2 WHERE user_id=$1`, [fromId, toId]);
+  }).catch((e) => {
+    if (e.code === '23505') throw new HttpError(409, 'This user already has some of the same contacts or mailboxes. Give the existing data to a new, empty user instead.');
+    throw e;
+  });
+}
+
+router.post('/users/:id/take-over-existing-data', async (req, res) => {
+  const u = await one(`SELECT * FROM users WHERE id=$1 AND role='user'`, [req.params.id]);
+  if (!u) throw new HttpError(404, 'User not found');
+  await handOver(req.user.id, u.id);
+  res.json({ ok: true });
+});
+
 router.post('/users', async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const name = String(req.body?.name || '').trim();
@@ -61,6 +89,7 @@ router.post('/users', async (req, res) => {
     `INSERT INTO users (email, name, password_hash, role, must_change_password, created_by) VALUES ($1,$2,$3,'user',TRUE,$4) RETURNING *`,
     [email, name, await hashPassword(password), req.user.id]
   ).catch((e) => { if (e.code === '23505') throw new HttpError(409, 'An account with this email already exists'); throw e; });
+  if (req.body.take_existing_data) await handOver(req.user.id, row.id);
   // The password is returned once so the admin can pass it on. The user must change it at first login.
   res.status(201).json({ user: publicUser(row), temporary_password: password });
 });

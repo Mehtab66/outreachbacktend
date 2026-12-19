@@ -101,11 +101,14 @@ export async function ensureSuperAdmin() {
     }
   }
   // Data created before accounts existed belongs to the super admin (visible, read-only)
-  for (const t of ['mailboxes', 'contacts', 'campaigns', 'briefs', 'companies', 'imports', 'contact_drafts', 'enrollments', 'messages', 'events', 'replies']) {
+  for (const t of OWNED_TABLES) {
     await query(`UPDATE ${t} SET user_id=$1 WHERE user_id IS NULL`, [id]);
   }
   return id;
 }
+
+/** Every table that carries an owner (user_id) */
+export const OWNED_TABLES = ['mailboxes', 'contacts', 'campaigns', 'briefs', 'companies', 'imports', 'contact_drafts', 'enrollments', 'messages', 'events', 'replies'];
 
 /* ---------------- Login rate limit (per email + IP) ---------------- */
 const attempts = new Map();
