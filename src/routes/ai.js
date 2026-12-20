@@ -2,8 +2,7 @@
 // and creating campaigns from what you approved. Nothing here sends email by itself.
 import { Router } from 'express';
 import multer from 'multer';
-import { parse } from 'csv-parse/sync';
-import ExcelJS from 'exceljs';
+import { readSpreadsheet } from '../lib/spreadsheet.js';
 import { many, one, query, tx, logEvent } from '../db.js';
 import { HttpError } from '../lib/auth.js';
 import { config } from '../config.js';
@@ -85,43 +84,7 @@ router.delete('/briefs/:id', async (req, res) => {
 });
 
 /* =========================== Smart import =========================== */
-async function readRows(file) {
-  const name = (file.originalname || '').toLowerCase();
-  if (name.endsWith('.xlsx')) {
-    const wb = new ExcelJS.Workbook();
-    await wb.xlsx.load(file.buffer);
-    const ws = wb.worksheets[0];
-    if (!ws) throw new HttpError(400, 'The Excel file has no sheets');
-    const cell = (c) => {
-      const v = c.value;
-      if (v == null) return '';
-      if (typeof v === 'object') return v.text || v.hyperlink || (v.richText ? v.richText.map((r) => r.text).join('') : v.result ?? '');
-      return String(v);
-    };
-    const headerRow = ws.getRow(1);
-    const headers = [];
-    headerRow.eachCell({ includeEmpty: true }, (c, i) => { headers[i - 1] = cell(c).trim() || `Column ${i}`; });
-    const rows = [];
-    ws.eachRow((row, n) => {
-      if (n === 1) return;
-      const obj = {};
-      headers.forEach((h, i) => { obj[h] = cell(row.getCell(i + 1)).trim(); });
-      if (Object.values(obj).some(Boolean)) rows.push(obj);
-    });
-    return { headers, rows };
-  }
-  if (name.endsWith('.xls')) throw new HttpError(400, 'Old .xls files are not supported. Save it as .xlsx or .csv first.');
-  const text = file.buffer.toString('utf8');
-  const delimiter = name.endsWith('.tsv') || (text.split('\n')[0].split('\t').length > text.split('\n')[0].split(',').length) ? '\t' : ',';
-  let rows;
-  try {
-    rows = parse(text, { columns: (h) => h.map((x, i) => String(x).trim() || `Column ${i + 1}`), bom: true, skip_empty_lines: true, trim: true, relax_column_count: true, delimiter });
-  } catch (err) {
-    throw new HttpError(400, `Could not read the file: ${err.message}`);
-  }
-  const headers = rows.length ? Object.keys(rows[0]) : [];
-  return { headers, rows };
-}
+const readRows = readSpreadsheet;
 
 // Step 1: upload -> headers, sample rows and a suggested column mapping (AI if available)
 router.post('/import/preview', upload.single('file'), async (req, res) => {

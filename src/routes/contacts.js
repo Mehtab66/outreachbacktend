@@ -1,12 +1,12 @@
 import { Router } from 'express';
 import multer from 'multer';
-import { parse } from 'csv-parse/sync';
+import { readSpreadsheet } from '../lib/spreadsheet.js';
 import { many, one, query, tx } from '../db.js';
 import { HttpError } from '../lib/auth.js';
 import { enrollContacts } from './campaigns.js';
 
 const router = Router();
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 const ALIASES = {
@@ -90,13 +90,8 @@ router.post('/', async (req, res) => {
 });
 
 router.post('/import', upload.single('file'), async (req, res) => {
-  if (!req.file) throw new HttpError(400, 'Upload a CSV file');
-  let rows;
-  try {
-    rows = parse(req.file.buffer, { columns: true, bom: true, skip_empty_lines: true, trim: true, relax_column_count: true });
-  } catch (err) {
-    throw new HttpError(400, `Could not read CSV: ${err.message}`);
-  }
+  const { rows } = await readSpreadsheet(req.file);
+  if (!rows.length) throw new HttpError(400, 'The file has no rows under the header');
   const tags = String(req.body.tags || '').split(',').map((t) => t.trim()).filter(Boolean);
   const result = { total: rows.length, created: 0, updated: 0, invalid: [], duplicates_in_file: 0 };
   const seen = new Set();
