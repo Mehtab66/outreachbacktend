@@ -62,7 +62,16 @@ async function bounceGuard(campaign) {
 
 export async function sendStep({ campaign, steps, step, enrollment, mailbox }) {
   const contact = await one('SELECT * FROM contacts WHERE id=$1', [enrollment.contact_id]);
-  if (campaign.kind === 'personalized') {
+  const written = enrollment.custom_steps?.[step.step_number - 1];
+  if (written && String(written.body || '').trim()) {
+    // You wrote this person's email yourself: send exactly that
+    step = { ...step, subject: written.subject || step.subject, body: written.body };
+  } else if (campaign.kind === 'manual') {
+    // 'Write myself' campaign and this email isn't written yet: hold this person until it is
+    await query(`UPDATE enrollments SET status='paused', waiting_for_emails=TRUE WHERE id=$1`, [enrollment.id]);
+    await logEvent('failed', { enrollmentId: enrollment.id, campaignId: campaign.id, contactId: contact.id, meta: { error: `Email ${step.step_number} for this contact isn't written yet. Paused until you write it.` } });
+    return { ok: false, error: 'email not written' };
+  } else if (campaign.kind === 'personalized') {
     // Use this person's own approved emails instead of the shared template
     const draft = await one(`SELECT steps FROM contact_drafts WHERE contact_id=$1 AND brief_id=$2 AND status='approved'`, [contact.id, campaign.brief_id]);
     const own = draft?.steps?.[step.step_number - 1];

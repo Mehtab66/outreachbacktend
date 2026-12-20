@@ -27,6 +27,12 @@ export async function enrollContacts(campaignId, contactIds) {
   return rowCount;
 }
 
+/** True when a contact in a 'write myself' campaign still needs one of its upcoming emails written */
+const NEEDS_EMAILS_SQL = (e = 'e') => `EXISTS (
+  SELECT 1 FROM sequence_steps s WHERE s.campaign_id=${e}.campaign_id AND s.step_number > ${e}.current_step AND (
+    coalesce(btrim(${e}.custom_steps->(s.step_number-1)->>'body'),'') = ''
+    OR ((s.step_number=1 OR NOT s.thread_reply) AND coalesce(btrim(${e}.custom_steps->(s.step_number-1)->>'subject'),'') = '')))`;
+
 const STATS_SQL = `
   SELECT
     count(*)::int AS enrolled,
@@ -53,6 +59,10 @@ async function loadCampaign(id) {
   campaign.mailbox_ids = campaign.mailboxes.map((m) => m.id);
   campaign.stats = await one(STATS_SQL, [id]);
   campaign.brief = campaign.brief_id ? await one('SELECT id, name FROM briefs WHERE id=$1', [campaign.brief_id]) : null;
+  if (campaign.kind === 'manual') {
+    campaign.emails_missing = (await one(
+      `SELECT count(*)::int AS n FROM enrollments e WHERE e.campaign_id=$1 AND e.status IN ('active','paused') AND ${NEEDS_EMAILS_SQL()}`, [id])).n;
+  }
   if (campaign.kind === 'personalized') {
     // Approved personal emails for this brief that are not in this campaign yet
     campaign.approved_waiting = (await one(
@@ -100,8 +110,8 @@ async function saveCampaign(client, id, b) {
   if (Array.isArray(b.steps)) {
     const kind = (await client.query('SELECT kind FROM campaigns WHERE id=$1', [id])).rows[0]?.kind;
     // Emails written by AI must be reviewed and approved before the campaign can launch
-    if (b.ai_written && kind !== 'personalized') await client.query(`UPDATE campaigns SET sequence_review='pending', sequence_approved_at=NULL WHERE id=$1`, [id]);
-    if (kind !== 'personalized') {
+    if (b.ai_written && kind === 'standard') await client.query(`UPDATE campaigns SET sequence_review='pending', sequence_approved_at=NULL WHERE id=$1`, [id]);
+    if (kind === 'standard') {
       b.steps.forEach((s, i) => { if (!String(s.body || '').trim()) throw new HttpError(400, `Step ${i + 1} has no body`); });
       if (b.steps[0] && !String(b.steps[0].subject || '').trim()) throw new HttpError(400, 'The first email needs a subject');
     }
@@ -123,7 +133,8 @@ router.post('/', async (req, res) => {
   const b = req.body || {};
   if (!b.name) throw new HttpError(400, 'Campaign name is required');
   const id = await tx(async (c) => {
-    const { rows: [row] } = await c.query('INSERT INTO campaigns (name, user_id) VALUES ($1,$2) RETURNING id', [b.name, req.uid]);
+    const kind = b.kind === 'manual' ? 'manual' : 'standard';
+    const { rows: [row] } = await c.query('INSERT INTO campaigns (name, user_id, kind) VALUES ($1,$2,$3) RETURNING id', [b.name, req.uid, kind]);
     await saveCampaign(c, row.id, b);
     return row.id;
   });
@@ -171,6 +182,7 @@ router.post('/:id/start', async (req, res) => {
   if (c.sequence_review === 'pending') throw new HttpError(400, 'The AI wrote these emails. Review and approve them on the Emails tab before launching.');
   if (!c.mailbox_ids.length) throw new HttpError(400, 'Pick at least one mailbox to send from');
   if (!c.stats.enrolled) throw new HttpError(400, 'Add some contacts to this campaign first');
+  if (c.kind === 'manual' && c.emails_missing) throw new HttpError(400, `${c.emails_missing} contact${c.emails_missing === 1 ? ' still needs' : 's still need'} their emails written. Open the Contacts tab and choose “Needs emails”.`);
   await query(`UPDATE campaigns SET status='active', paused_reason=NULL, updated_at=now() WHERE id=$1`, [c.id]);
   await logEvent('campaign_started', { campaignId: c.id });
   res.json(await loadCampaign(c.id));
@@ -206,6 +218,8 @@ const ENROLL_FILTERS = {
   unsubscribed: `e.status='unsubscribed'`,
   completed: `e.status='completed'`,
   paused: `e.status='paused'`,
+  needs_emails: `e.status IN ('active','paused') AND ${NEEDS_EMAILS_SQL()}`,
+  own_emails: `EXISTS (SELECT 1 FROM jsonb_array_elements(e.custom_steps) x WHERE coalesce(btrim(x->>'body'),'') <> '')`,
   failed: `e.status IN ('failed','stopped')`,
 };
 
@@ -223,6 +237,8 @@ router.get('/:id/enrollments', async (req, res) => {
   params.push(limit, (page - 1) * limit);
   const rows = await many(
     `SELECT e.*, c.email, c.first_name, c.last_name, c.company, mb.email AS mailbox_email,
+       (SELECT count(*)::int FROM jsonb_array_elements(e.custom_steps) x WHERE coalesce(btrim(x->>'body'),'') <> '') AS own_steps,
+       ${NEEDS_EMAILS_SQL()} AS needs_emails,
        agg.opens, agg.clicks, agg.last_opened_at, agg.first_opened_at, agg.bounce_reason
      FROM enrollments e JOIN contacts c ON c.id=e.contact_id LEFT JOIN mailboxes mb ON mb.id=e.mailbox_id
      LEFT JOIN LATERAL (
@@ -234,6 +250,69 @@ router.get('/:id/enrollments', async (req, res) => {
     params
   );
   res.json({ rows, total, page, limit });
+});
+
+/* ---------- One contact's own emails (write them yourself) ---------- */
+async function loadEnrollment(campaignId, eid) {
+  const e = await one(
+    `SELECT e.*, c.email, c.first_name, c.last_name, c.company, c.title FROM enrollments e JOIN contacts c ON c.id=e.contact_id WHERE e.id=$1 AND e.campaign_id=$2`,
+    [eid, campaignId]);
+  if (!e) throw new HttpError(404, 'This contact is not in the campaign');
+  return e;
+}
+
+router.get('/:id/enrollments/:eid/emails', async (req, res) => {
+  const c = await loadCampaign(req.params.id);
+  const e = await loadEnrollment(c.id, req.params.eid);
+  const sent = await many(`SELECT step_number, subject, body_html, sent_at FROM messages WHERE enrollment_id=$1 AND status IN ('sent','bounced') ORDER BY step_number`, [e.id]);
+  const draft = c.kind === 'personalized'
+    ? await one(`SELECT steps FROM contact_drafts WHERE contact_id=$1 AND brief_id=$2 AND status='approved'`, [e.contact_id, c.brief_id]) : null;
+  const steps = c.steps.map((st, i) => {
+    const own = e.custom_steps?.[i];
+    const base = c.kind === 'personalized' ? (draft?.steps?.[i] || {}) : st;
+    return {
+      step_number: st.step_number, delay_days: st.delay_days, thread_reply: st.thread_reply,
+      needs_subject: st.step_number === 1 || !st.thread_reply,
+      template: c.kind === 'manual' ? null : { subject: base.subject || '', body: base.body || '' },
+      own: own && String(own.body || '').trim() ? { subject: own.subject || '', body: own.body } : null,
+      sent: sent.find((m) => m.step_number === st.step_number) || null,
+    };
+  });
+  res.json({
+    enrollment: { id: e.id, status: e.status, current_step: e.current_step, waiting_for_emails: e.waiting_for_emails },
+    contact: { id: e.contact_id, email: e.email, first_name: e.first_name, last_name: e.last_name, company: e.company, title: e.title },
+    kind: c.kind, steps,
+  });
+});
+
+router.put('/:id/enrollments/:eid/emails', async (req, res) => {
+  const c = await loadCampaign(req.params.id);
+  const e = await loadEnrollment(c.id, req.params.eid);
+  const input = Array.isArray(req.body?.steps) ? req.body.steps : [];
+  const custom = c.steps.map((st, i) => {
+    // Emails already sent can't be changed
+    if (st.step_number <= e.current_step) return e.custom_steps?.[i] ?? null;
+    const x = input[i] || {};
+    const body = String(x.body || '').trim();
+    const subject = String(x.subject || '').trim();
+    const needsSubject = st.step_number === 1 || !st.thread_reply;
+    const label = st.step_number === 1 ? 'The first email' : `Follow-up ${st.step_number - 1}`;
+    if (c.kind === 'manual') {
+      // Half-written is fine to save; nothing goes to this person until every email is written
+      if (body && needsSubject && !subject) throw new HttpError(400, `${label} needs a subject`);
+    } else if (body && needsSubject && !subject && !(c.steps[i].subject || '').trim()) {
+      throw new HttpError(400, `${label} needs a subject`);
+    }
+    return body ? { subject: needsSubject ? subject : '', body } : null;
+  });
+  const row = await one(`UPDATE enrollments SET custom_steps=$2 WHERE id=$1 RETURNING *`, [e.id, JSON.stringify(custom)]);
+  // Paused only because an email was missing? Now that it's written, carry on.
+  const stillMissing = c.kind === 'manual' && (await one(`SELECT ${NEEDS_EMAILS_SQL()} AS m FROM enrollments e WHERE e.id=$1`, [e.id])).m;
+  if (row.waiting_for_emails && !stillMissing) {
+    await query(`UPDATE enrollments SET waiting_for_emails=FALSE, status=CASE WHEN status='paused' THEN 'active' ELSE status END, next_send_at=COALESCE(next_send_at, now()) WHERE id=$1`, [e.id]);
+  }
+  const written = custom.filter(Boolean).length;
+  res.json({ ok: true, own_steps: written, total: c.steps.length, complete: written === c.steps.length });
 });
 
 router.post('/:id/enrollments/:eid/:action', async (req, res) => {
@@ -318,6 +397,16 @@ async function previewData(campaignId, stepNumber, contactId) {
     step = { ...step, subject: ds.subject, body: ds.body };
     contactId = d.contact_id;
   }
+  // A contact's own hand-written version of this step wins over the template
+  const i = (stepNumber || 1) - 1;
+  const ownWritten = `coalesce(btrim(e.custom_steps->${i}->>'body'),'') <> ''`;
+  const own = contactId
+    ? await one(`SELECT e.custom_steps->${i} AS s, e.contact_id FROM enrollments e WHERE e.campaign_id=$1 AND e.contact_id=$2 AND ${ownWritten}`, [campaignId, contactId])
+    : camp?.kind === 'manual'
+      ? await one(`SELECT e.custom_steps->${i} AS s, e.contact_id FROM enrollments e WHERE e.campaign_id=$1 AND ${ownWritten} ORDER BY e.id LIMIT 1`, [campaignId])
+      : null;
+  if (own) { step = { ...step, subject: own.s.subject || step.subject, body: own.s.body }; contactId = own.contact_id; }
+  else if (camp?.kind === 'manual') throw new HttpError(404, contactId ? "This email isn't written yet for this contact" : 'No one has this email written yet. Write it on the Contacts tab.');
   const contact = contactId
     ? await one('SELECT * FROM contacts WHERE id=$1 AND user_id=(SELECT user_id FROM campaigns WHERE id=$2)', [contactId, campaignId])
     : await one('SELECT c.* FROM contacts c JOIN enrollments e ON e.contact_id=c.id WHERE e.campaign_id=$1 ORDER BY e.id LIMIT 1', [campaignId]);
