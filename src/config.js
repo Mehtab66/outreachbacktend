@@ -23,6 +23,10 @@ export const config = {
   aiConcurrency: Math.max(1, Number(process.env.AI_CONCURRENCY) || 2),
   // AI jobs never send email, so they have their own switch, separate from DISABLE_WORKERS
   disableAiWorker: process.env.DISABLE_AI_WORKER === 'true',
+  // Website crawl before company research: how many pages to read per site (more = better research, slower, more AI tokens)
+  crawlMaxPages: Math.min(200, Math.max(1, Number(process.env.CRAWL_MAX_PAGES) || 25)),
+  // Only for local testing: allow crawling private/internal addresses (never turn on in production)
+  crawlAllowPrivate: process.env.CRAWL_ALLOW_PRIVATE === 'true',
 };
 
 if (config.jwtSecret === 'dev-jwt-secret' || config.encryptionKey === 'dev-encryption-key') {
