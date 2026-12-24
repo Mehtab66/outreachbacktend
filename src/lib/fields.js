@@ -9,6 +9,7 @@ export function ruleField(header) {
   if (/^(first|fname|given)/.test(k)) return 'first_name';
   if (/^(last|lname|surname|family)/.test(k)) return 'last_name';
   if (/^(name|fullname|contactname|contact|person)$/.test(k)) return 'full_name';
+  if (/linkedin/.test(k)) return 'linkedin'; // before 'website': "LinkedIn URL" is not their website
   if (/(website|domain|url|site|homepage)/.test(k)) return 'website';
   if (/(company|organi|business|employer|account|practice|clinic|firm|agency)/.test(k)) return 'company';
   if (/(title|role|position|designation|job)/.test(k)) return 'title';
@@ -63,5 +64,24 @@ export function applyMapping(row, mapping) {
     if (!out.last_name) out.last_name = rest.join(' ');
   }
   out.email = (out.email || '').toLowerCase();
+  // A LinkedIn link put in the website column belongs in linkedin
+  if (out.website && isLinkedinUrl(out.website)) { if (!out.linkedin) out.linkedin = out.website; out.website = ''; }
+  if (out.linkedin) out.linkedin = normLinkedin(out.linkedin);
   return out;
+}
+
+export const isLinkedinUrl = (v) => /(^|\.|\/)linkedin\.com\//i.test(String(v || ''));
+
+/** "linkedin.com/in/ali-khan/?trk=x" -> "https://www.linkedin.com/in/ali-khan" ('' if it isn't a LinkedIn link) */
+export function normLinkedin(v) {
+  let s = String(v || '').trim();
+  if (!s) return '';
+  if (!/^[a-z]+:\/\//i.test(s)) s = `https://${s.replace(/^\/+/, '')}`;
+  try {
+    const u = new URL(s);
+    if (!/(^|\.)linkedin\.com$/i.test(u.hostname)) return '';
+    const path = u.pathname.replace(/\/+$/, '');
+    if (!path || path === '/') return '';
+    return `https://www.linkedin.com${path}`;
+  } catch { return ''; }
 }

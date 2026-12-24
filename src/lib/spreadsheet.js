@@ -32,6 +32,7 @@ async function readXlsx(buffer) {
   const headers = [];
   ws.getRow(headerRowNo).eachCell({ includeEmpty: true }, (c, i) => { headers[i - 1] = cellText(c).trim() || `Column ${i}`; });
   for (let i = 0; i < headers.length; i++) if (!headers[i]) headers[i] = `Column ${i + 1}`;
+  headers.splice(0, headers.length, ...uniqueHeaders(headers));
   const rows = [];
   ws.eachRow((row, n) => {
     if (n <= headerRowNo) return;
@@ -40,6 +41,20 @@ async function readXlsx(buffer) {
     if (Object.values(obj).some(Boolean)) rows.push(obj);
   });
   return { headers, rows };
+}
+
+/** Same column name twice ("Follow-up", "Follow-up") -> "Follow-up", "Follow-up 2", so no column is lost */
+function uniqueHeaders(list) {
+  const seen = new Map();
+  return list.map((h) => {
+    const base = String(h);
+    if (!seen.has(base.toLowerCase())) { seen.set(base.toLowerCase(), 1); return base; }
+    let n = seen.get(base.toLowerCase()) + 1;
+    while (seen.has(`${base} ${n}`.toLowerCase())) n++;
+    seen.set(base.toLowerCase(), n);
+    seen.set(`${base} ${n}`.toLowerCase(), 1);
+    return `${base} ${n}`;
+  });
 }
 
 export async function readSpreadsheet(file) {
@@ -54,7 +69,7 @@ export async function readSpreadsheet(file) {
     : first.split(';').length > first.split(',').length ? ';' : ',';
   let rows;
   try {
-    rows = parse(text, { columns: (h) => h.map((x, i) => String(x).trim() || `Column ${i + 1}`), bom: true, skip_empty_lines: true, trim: true, relax_column_count: true, delimiter });
+    rows = parse(text, { columns: (h) => uniqueHeaders(h.map((x, i) => String(x).trim() || `Column ${i + 1}`)), bom: true, skip_empty_lines: true, trim: true, relax_column_count: true, delimiter });
   } catch (err) {
     throw new HttpError(400, `Could not read the file: ${err.message}`);
   }

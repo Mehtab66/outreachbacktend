@@ -3,6 +3,7 @@ import multer from 'multer';
 import { readSpreadsheet } from '../lib/spreadsheet.js';
 import { many, one, query, tx } from '../db.js';
 import { HttpError } from '../lib/auth.js';
+import { isLinkedinUrl, normLinkedin } from '../lib/fields.js';
 import { enrollContacts } from './campaigns.js';
 
 const router = Router();
@@ -16,6 +17,7 @@ const ALIASES = {
   company: ['company', 'company_name', 'organization', 'organisation', 'account', 'business'],
   title: ['title', 'job_title', 'position', 'role', 'designation'],
   website: ['website', 'domain', 'url', 'company_website'],
+  linkedin: ['linkedin', 'linkedin_url', 'linkedin_profile', 'linkedin_link', 'linkedin_profile_url', 'profile_url', 'li_url'],
   phone: ['phone', 'phone_number', 'mobile', 'telephone'],
 };
 const norm = (h) => String(h).trim().toLowerCase().replace(/[\s\-/.]+/g, '_');
@@ -36,6 +38,8 @@ function mapRow(row) {
     used.add(nameKey);
   }
   for (const k of keys) if (!used.has(k) && String(row[k] ?? '').trim() !== '') out.custom[norm(k)] = String(row[k]).trim();
+  if (out.website && isLinkedinUrl(out.website)) { if (!out.linkedin) out.linkedin = out.website; out.website = ''; }
+  out.linkedin = normLinkedin(out.linkedin);
   return out;
 }
 
@@ -82,9 +86,9 @@ router.post('/', async (req, res) => {
   const email = String(b.email || '').trim().toLowerCase();
   if (!EMAIL_RE.test(email)) throw new HttpError(400, 'Valid email is required');
   const row = await one(
-    `INSERT INTO contacts (email, first_name, last_name, company, title, website, phone, custom, tags, user_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-    [email, b.first_name || '', b.last_name || '', b.company || '', b.title || '', b.website || '', b.phone || '', b.custom || {}, b.tags || [], req.uid]
+    `INSERT INTO contacts (email, first_name, last_name, company, title, website, phone, custom, tags, user_id, linkedin)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+    [email, b.first_name || '', b.last_name || '', b.company || '', b.title || '', b.website || '', b.phone || '', b.custom || {}, b.tags || [], req.uid, normLinkedin(b.linkedin)]
   ).catch((e) => { if (e.code === '23505') throw new HttpError(409, 'This email is already in your contacts'); throw e; });
   res.status(201).json(row);
 });
@@ -105,9 +109,10 @@ router.post('/import', upload.single('file'), async (req, res) => {
       if (seen.has(email)) { result.duplicates_in_file++; continue; }
       seen.add(email);
       const { rows: [row] } = await c.query(
-        `INSERT INTO contacts (email, first_name, last_name, company, title, website, phone, custom, tags, user_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+        `INSERT INTO contacts (email, first_name, last_name, company, title, website, phone, custom, tags, user_id, linkedin)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
          ON CONFLICT (user_id, (lower(email))) DO UPDATE SET
+           linkedin   = COALESCE(NULLIF(EXCLUDED.linkedin,''),   contacts.linkedin),
            first_name = COALESCE(NULLIF(EXCLUDED.first_name,''), contacts.first_name),
            last_name  = COALESCE(NULLIF(EXCLUDED.last_name,''),  contacts.last_name),
            company    = COALESCE(NULLIF(EXCLUDED.company,''),    contacts.company),
@@ -117,7 +122,7 @@ router.post('/import', upload.single('file'), async (req, res) => {
            custom     = contacts.custom || EXCLUDED.custom,
            tags       = ARRAY(SELECT DISTINCT unnest(contacts.tags || EXCLUDED.tags))
          RETURNING id, (xmax = 0) AS inserted`,
-        [email, r.first_name || '', r.last_name || '', r.company || '', r.title || '', r.website || '', r.phone || '', r.custom, tags, req.uid]
+        [email, r.first_name || '', r.last_name || '', r.company || '', r.title || '', r.website || '', r.phone || '', r.custom, tags, req.uid, r.linkedin || '']
       );
       row.inserted ? result.created++ : result.updated++;
       ids.push(row.id);
@@ -154,9 +159,10 @@ router.put('/:id', async (req, res) => {
   const b = req.body || {};
   const row = await one(
     `UPDATE contacts SET first_name=COALESCE($2,first_name), last_name=COALESCE($3,last_name), company=COALESCE($4,company),
-       title=COALESCE($5,title), website=COALESCE($6,website), phone=COALESCE($7,phone), custom=COALESCE($8,custom), tags=COALESCE($9,tags)
+       title=COALESCE($5,title), website=COALESCE($6,website), phone=COALESCE($7,phone), custom=COALESCE($8,custom), tags=COALESCE($9,tags),
+       linkedin=COALESCE($11,linkedin)
      WHERE id=$1 AND user_id=$10 RETURNING *`,
-    [req.params.id, b.first_name, b.last_name, b.company, b.title, b.website, b.phone, b.custom, b.tags, req.uid]
+    [req.params.id, b.first_name, b.last_name, b.company, b.title, b.website, b.phone, b.custom, b.tags, req.uid, b.linkedin === undefined ? null : normLinkedin(b.linkedin)]
   );
   if (!row) throw new HttpError(404, 'Contact not found');
   res.json(row);
