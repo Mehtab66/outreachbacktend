@@ -14,6 +14,7 @@ import contactRoutes from './routes/contacts.js';
 import campaignRoutes from './routes/campaigns.js';
 import statsRoutes from './routes/stats.js';
 import aiRoutes from './routes/ai.js';
+import emailImportRoutes from './routes/emailImport.js';
 import { aiTick, recoverStuckJobs } from './services/aiQueue.js';
 import { tick } from './services/scheduler.js';
 import { syncAll } from './services/inbox.js';
@@ -45,6 +46,7 @@ app.use('/api/mailboxes', mailboxRoutes);
 app.use('/api/contacts', contactRoutes);
 app.use('/api/campaigns', campaignRoutes);
 app.use('/api/ai', aiRoutes);
+app.use('/api/email-import', emailImportRoutes);
 app.use('/api', statsRoutes);
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 
