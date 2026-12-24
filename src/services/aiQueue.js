@@ -3,7 +3,14 @@
 import { query, one, many, pool } from '../db.js';
 import { config } from '../config.js';
 import { aiConfigured } from './ai.js';
-import { researchCompany, writeContactEmails, DEFAULT_STEP_COUNT } from './aiTasks.js';
+import { researchCompany, researchPerson, writeContactEmails, DEFAULT_STEP_COUNT } from './aiTasks.js';
+import { crawlSite, siteDigest, crawlSummary } from './crawler.js';
+
+const addUsage = (a, b = {}) => ({
+  input_tokens: (a.input_tokens || 0) + (b.input_tokens || 0),
+  output_tokens: (a.output_tokens || 0) + (b.output_tokens || 0),
+  search_calls: (a.search_calls || 0) + (b.search_calls || 0),
+});
 
 const MAX_ATTEMPTS = 3;
 let inFlight = 0;
@@ -26,10 +33,19 @@ async function runResearch(job) {
   if (!brief) throw Object.assign(new Error('Pick a brief before researching'), { retryable: false });
   await query(`UPDATE companies SET status='researching', error=NULL WHERE id=$1`, [company.id]);
   const contacts = await many('SELECT first_name, title FROM contacts WHERE company_id=$1 LIMIT 5', [company.id]);
-  const { research, sources, usage } = await researchCompany({ company, brief, contacts });
+  // Read their website first, so the research is based on what their pages actually say
+  const site = company.website || (company.domain ? `https://${company.domain}` : '');
+  let crawl = null;
+  if (site) {
+    try { crawl = await crawlSite(site); } catch (err) { crawl = { pages: [], page_count: 0, error: err.message }; }
+    await query(`UPDATE companies SET crawl=$2 WHERE id=$1`, [company.id, crawl.pages ? crawlSummary({ ...crawl, tech: crawl.tech || [], social: crawl.social || [], emails: crawl.emails || [], external_domains: crawl.external_domains || [] }) : null]);
+  }
+  const { research, sources, usage } = await researchCompany({ company, brief, contacts, siteText: siteDigest(crawl), crawl });
+  // Pages we read count as sources too
+  const allSources = [...new Set([...(crawl?.pages || []).slice(0, 8).map((p) => p.url), ...sources])].slice(0, 20);
   await query(
     `UPDATE companies SET status='review', research=$2, ai_research=$2, sources=$3, edited=FALSE, researched_at=now(), error=NULL WHERE id=$1`,
-    [company.id, research, JSON.stringify(sources)]
+    [company.id, research, JSON.stringify(allSources)]
   );
   return usage;
 }
@@ -44,7 +60,18 @@ async function runWriting(job) {
   ]);
   if (!contact || !brief) return {};
   await query(`UPDATE contact_drafts SET status='writing', error=NULL WHERE id=$1`, [draft.id]);
-  const { steps, usage } = await writeContactEmails({ contact, company, research: company?.research, brief, stepCount: DEFAULT_STEP_COUNT });
+  let usage = {};
+  // Has a LinkedIn link: look the person up first (once; re-writing the emails reuses it)
+  let person = draft.person_research;
+  if (contact.linkedin && !person) {
+    const r = await researchPerson({ contact, company, brief });
+    person = r.person;
+    usage = addUsage(usage, r.usage);
+    await query(`UPDATE contact_drafts SET person_research=$2, person_sources=$3 WHERE id=$1`, [draft.id, person, JSON.stringify(r.sources)]);
+  }
+  const w = await writeContactEmails({ contact, company, research: company?.research, person, brief, stepCount: DEFAULT_STEP_COUNT });
+  const steps = w.steps;
+  usage = addUsage(usage, w.usage);
   await query(
     `UPDATE contact_drafts SET status='review', steps=$2, ai_steps=$2, edited=FALSE, generated_at=now(), error=NULL WHERE id=$1`,
     [draft.id, JSON.stringify(steps)]

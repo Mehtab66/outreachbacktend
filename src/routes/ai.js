@@ -111,7 +111,8 @@ router.post('/import/commit', upload.single('file'), async (req, res) => {
   const extraTags = String(req.body.tags || '').split(',').map((t) => t.trim()).filter(Boolean);
   const { rows } = await readRows(req.file);
 
-  const s = { total_rows: rows.length, created: 0, updated: 0, invalid: [], duplicates_in_file: 0, with_company: 0, without_company: 0, guessed_from_email: 0, free_email: 0, new_companies: 0, unique_companies: 0 };
+  const s = { total_rows: rows.length, created: 0, updated: 0, invalid: [], duplicates_in_file: 0, with_company: 0, without_company: 0, guessed_from_email: 0, free_email: 0, new_companies: 0, unique_companies: 0,
+    with_website: 0, with_linkedin: 0, with_both: 0, linkedin_only: 0, email_only: 0 };
   const companyIds = new Set();
   const seen = new Set();
 
@@ -150,11 +151,17 @@ router.post('/import/commit', upload.single('file'), async (req, res) => {
         companyIds.add(companyId);
       }
       companyId ? s.with_company++ : s.without_company++;
-      const tags = [...new Set([...extraTags, importTag, companyId ? 'has-company' : 'no-company'])];
+      // Who has what: drives which AI path each person goes down
+      const hasSite = !!domainFromWebsite(r.website) && !r.website.includes('linkedin.com');
+      if (hasSite) s.with_website++;
+      if (r.linkedin) s.with_linkedin++;
+      if (hasSite && r.linkedin) s.with_both++;
+      if (!companyId) r.linkedin ? s.linkedin_only++ : s.email_only++;
+      const tags = [...new Set([...extraTags, importTag, companyId ? 'has-company' : 'no-company', ...(r.linkedin ? ['has-linkedin'] : [])])];
 
       const { rows: [row] } = await c.query(
-        `INSERT INTO contacts (email, first_name, last_name, company, title, website, phone, custom, tags, company_id, import_id, user_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+        `INSERT INTO contacts (email, first_name, last_name, company, title, website, phone, custom, tags, company_id, import_id, user_id, linkedin)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
          ON CONFLICT (user_id, (lower(email))) DO UPDATE SET
            first_name = COALESCE(NULLIF(EXCLUDED.first_name,''), contacts.first_name),
            last_name  = COALESCE(NULLIF(EXCLUDED.last_name,''),  contacts.last_name),
@@ -165,9 +172,10 @@ router.post('/import/commit', upload.single('file'), async (req, res) => {
            custom     = contacts.custom || EXCLUDED.custom,
            tags       = ARRAY(SELECT DISTINCT unnest(contacts.tags || EXCLUDED.tags)),
            company_id = COALESCE(EXCLUDED.company_id, contacts.company_id),
-           import_id  = EXCLUDED.import_id
+           import_id  = EXCLUDED.import_id,
+           linkedin   = COALESCE(NULLIF(EXCLUDED.linkedin,''),   contacts.linkedin)
          RETURNING (xmax = 0) AS inserted`,
-        [r.email, r.first_name || '', r.last_name || '', companyName, r.title || '', r.website || '', r.phone || '', r.custom, tags, companyId, imp.id, req.uid]
+        [r.email, r.first_name || '', r.last_name || '', companyName, r.title || '', r.website || '', r.phone || '', r.custom, tags, companyId, imp.id, req.uid, r.linkedin || '']
       );
       row.inserted ? s.created++ : s.updated++;
     }
@@ -288,12 +296,17 @@ router.post('/drafts/generate', async (req, res) => {
   const brief = await one('SELECT id FROM briefs WHERE id=$1 AND user_id=$2', [b.brief_id, req.uid]);
   if (!brief) throw new HttpError(400, 'Choose a brief');
   const params = [brief.id, req.uid];
-  let filter = `co.status='approved' AND co.user_id=$2 AND ct.user_id=$2`;
-  if (b.company_ids?.length) { params.push(b.company_ids.map(Number)); filter += ` AND co.id = ANY($${params.length})`; }
-  if (b.contact_ids?.length) { params.push(b.contact_ids.map(Number)); filter += ` AND ct.id = ANY($${params.length})`; }
+  // Who gets personal emails: people at approved companies, and (people: true) people with
+  // only a LinkedIn link and no company, whose emails are written from their public profile.
+  let extra = '';
+  if (b.company_ids?.length) { params.push(b.company_ids.map(Number)); extra += ` AND ct.company_id = ANY($${params.length})`; }
+  if (b.contact_ids?.length) { params.push(b.contact_ids.map(Number)); extra += ` AND ct.id = ANY($${params.length})`; }
+  if (b.import_id) { params.push(Number(b.import_id)); extra += ` AND ct.import_id = $${params.length}`; }
+  const who = [b.companies !== false ? `co.status='approved'` : null, b.people ? `(ct.company_id IS NULL AND ct.linkedin <> '')` : null].filter(Boolean);
+  if (!who.length) throw new HttpError(400, 'Nothing to write');
   const targets = await many(
-    `SELECT ct.id AS contact_id, co.id AS company_id FROM contacts ct JOIN companies co ON co.id=ct.company_id
-     WHERE ${filter} AND ct.unsubscribed_at IS NULL AND ct.bounced_at IS NULL
+    `SELECT ct.id AS contact_id, co.id AS company_id FROM contacts ct LEFT JOIN companies co ON co.id=ct.company_id AND co.user_id=$2
+     WHERE ct.user_id=$2 AND (${who.join(' OR ')})${extra} AND ct.unsubscribed_at IS NULL AND ct.bounced_at IS NULL
        AND NOT EXISTS (SELECT 1 FROM contact_drafts d WHERE d.contact_id=ct.id AND d.brief_id=$1 AND d.status IN ('approved','queued','writing','review'))`,
     params
   );
@@ -326,7 +339,7 @@ router.get('/drafts', async (req, res) => {
   const total = (await one(`SELECT count(*)::int AS n ${from} WHERE ${w}`, params)).n;
   params.push(limit, (page - 1) * limit);
   const rows = await many(
-    `SELECT d.*, ct.email, ct.first_name, ct.last_name, ct.title, co.name AS company_name, co.research->>'fit' AS fit, b.name AS brief_name,
+    `SELECT d.*, ct.email, ct.first_name, ct.last_name, ct.title, ct.linkedin, co.name AS company_name, co.research->>'fit' AS fit, b.name AS brief_name,
        EXISTS (SELECT 1 FROM enrollments e JOIN campaigns c ON c.id=e.campaign_id WHERE e.contact_id=d.contact_id AND c.kind='personalized' AND c.brief_id=d.brief_id) AS in_campaign
      ${from} LEFT JOIN briefs b ON b.id=d.brief_id
      WHERE ${w} ORDER BY CASE d.status WHEN 'review' THEN 0 WHEN 'failed' THEN 1 WHEN 'writing' THEN 2 WHEN 'queued' THEN 3 WHEN 'approved' THEN 4 ELSE 5 END, d.id
@@ -407,8 +420,8 @@ router.post('/campaigns/general', async (req, res) => {
     return row;
   });
   const contactIds = b.import_id
-    ? (await many(`SELECT id FROM contacts WHERE import_id=$1 AND user_id=$2 AND company_id IS NULL`, [b.import_id, req.uid])).map((r) => r.id)
-    : (await many(`SELECT id FROM contacts WHERE user_id=$1 AND company_id IS NULL`, [req.uid])).map((r) => r.id);
+    ? (await many(`SELECT id FROM contacts WHERE import_id=$1 AND user_id=$2 AND company_id IS NULL AND (linkedin = '' OR $3)`, [b.import_id, req.uid, !!b.include_linkedin])).map((r) => r.id)
+    : (await many(`SELECT id FROM contacts WHERE user_id=$1 AND company_id IS NULL AND (linkedin = '' OR $2)`, [req.uid, !!b.include_linkedin])).map((r) => r.id);
   const enrolled = await enrollContacts(campaign.id, contactIds);
   res.status(201).json({ campaign_id: campaign.id, enrolled, ai_written: !!steps, ai_error: aiError });
 });
