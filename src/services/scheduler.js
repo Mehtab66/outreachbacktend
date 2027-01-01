@@ -148,7 +148,7 @@ export async function sendStep({ campaign, steps, step, enrollment, mailbox }) {
     } else {
       const fails = enrollment.fail_count + 1;
       await query(
-        `UPDATE enrollments SET fail_count=$2, next_send_at=now() + interval '30 minutes', status=CASE WHEN $2 >= $3 THEN 'failed' ELSE status END WHERE id=$1`,
+        `UPDATE enrollments SET fail_count=$2::int, next_send_at=now() + interval '30 minutes', status=CASE WHEN $2::int >= $3::int THEN 'failed' ELSE status END WHERE id=$1`,
         [enrollment.id, fails, MAX_FAILS]
       );
       await query(`UPDATE mailboxes SET last_error=$2, next_available_at=$3 WHERE id=$1`, [mailbox.id, err.message, new Date(Date.now() + gapMs)]);
